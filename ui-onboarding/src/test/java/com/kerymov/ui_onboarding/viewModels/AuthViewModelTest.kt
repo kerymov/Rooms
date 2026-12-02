@@ -1,6 +1,7 @@
 package com.kerymov.ui_onboarding.viewModels
 
 import app.cash.turbine.test
+import com.kerymov.domain_core.exceptions.CommonException
 import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_onboarding.useCases.SignInUseCase
 import com.kerymov.domain_onboarding.useCases.SignUpUseCase
@@ -24,20 +25,20 @@ import org.junit.Test
 import org.junit.rules.TestWatcher
 import org.junit.runner.Description
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class MainDispatcherRule(
     val testDispatcher: TestDispatcher = StandardTestDispatcher(),
 ) : TestWatcher() {
+    @OptIn(ExperimentalCoroutinesApi::class)
     override fun starting(description: Description) {
         Dispatchers.setMain(testDispatcher)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     override fun finished(description: Description) {
         Dispatchers.resetMain()
     }
 }
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class AuthViewModelTest {
 
     private val username = "user"
@@ -89,7 +90,7 @@ class AuthViewModelTest {
     fun `failed sign up updates uiState to Error`() = runTest {
         coEvery {
             signUpUseCase.invoke(username, password, passwordConfirm)
-        } returns BaseResult.Error(500, "Server error")
+        } returns BaseResult.Error(CommonException.BackendException(500, "Server error"))
 
         val authViewModel = AuthViewModel(signInUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
 
@@ -102,8 +103,8 @@ class AuthViewModelTest {
             val latestState = awaitItem()
             assertTrue(latestState is AuthUiState.Error)
             latestState as AuthUiState.Error
-            assertEquals(latestState.code, 500)
-            assertEquals(latestState.message, "Server error")
+            assertEquals(500, latestState.code)
+            assertEquals("Server error", latestState.message)
 
             cancelAndIgnoreRemainingEvents()
         }
@@ -117,7 +118,7 @@ class AuthViewModelTest {
     fun `failed with exception sign up updates uiState to Error`() = runTest {
         coEvery {
             signUpUseCase.invoke(username, password, passwordConfirm)
-        } returns BaseResult.Exception("Runtime exception")
+        } returns BaseResult.Error(CommonException.ConnectionException(RuntimeException("Network error")))
 
         val authViewModel = AuthViewModel(signInUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
 
@@ -130,8 +131,8 @@ class AuthViewModelTest {
             val latestState = awaitItem()
             assertTrue(latestState is AuthUiState.Error)
             latestState as AuthUiState.Error
-            assertEquals(latestState.code, null)
-            assertEquals(latestState.message, "Runtime exception")
+            assertEquals(null, latestState.code)
+            assertEquals("Network connection error", latestState.message)
 
             cancelAndIgnoreRemainingEvents()
         }
@@ -169,7 +170,7 @@ class AuthViewModelTest {
     fun `failed sign in updates uiState to Error`() = runTest {
         coEvery {
             signInUseCase.invoke(username, password)
-        } returns BaseResult.Error(500, "Server error")
+        } returns BaseResult.Error(CommonException.BackendException(500, "Server error"))
 
         val authViewModel = AuthViewModel(signInUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
 
@@ -182,8 +183,8 @@ class AuthViewModelTest {
             val latestState = awaitItem()
             assertTrue(latestState is AuthUiState.Error)
             latestState as AuthUiState.Error
-            assertEquals(latestState.code, 500)
-            assertEquals(latestState.message, "Server error")
+            assertEquals(500, latestState.code)
+            assertEquals("Server error", latestState.message)
 
             cancelAndIgnoreRemainingEvents()
         }
@@ -197,7 +198,7 @@ class AuthViewModelTest {
     fun `failed with exception sign in updates uiState to Error`() = runTest {
         coEvery {
             signInUseCase.invoke(username, password)
-        } returns BaseResult.Exception("Runtime exception")
+        } returns BaseResult.Error(CommonException.ConnectionException(RuntimeException("Network error")))
 
         val authViewModel = AuthViewModel(signInUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
 
@@ -210,8 +211,8 @@ class AuthViewModelTest {
             val latestState = awaitItem()
             assertTrue(latestState is AuthUiState.Error)
             latestState as AuthUiState.Error
-            assertEquals(latestState.code, null)
-            assertEquals(latestState.message, "Runtime exception")
+            assertEquals(null, latestState.code)
+            assertEquals("Network connection error", latestState.message)
 
             cancelAndIgnoreRemainingEvents()
         }
@@ -221,4 +222,3 @@ class AuthViewModelTest {
         }
     }
 }
-
