@@ -34,50 +34,53 @@ class SignUpUseCaseTest {
 
     @Test
     fun `signUp returns Success when repository returns Success`() = runBlocking {
+        val email = "user@test.com"
         val username = "user"
         val password = "pass"
         val passwordConfirm = "pass"
 
-        coEvery { repository.signUp(any(), any(), any()) } returns BaseResult.Success(Unit)
+        coEvery { repository.signUpWithEmailAndPassword(any(), any(), any(), any()) } returns BaseResult.Success(Unit)
 
-        val result = useCase.invoke(username, password, passwordConfirm)
+        val result = useCase.invoke(email, password, passwordConfirm, username)
 
         assertTrue(result is BaseResult.Success)
-        coVerify(exactly = 1) { repository.signUp(username, password, passwordConfirm) }
+        coVerify(exactly = 1) { repository.signUpWithEmailAndPassword(email, password, passwordConfirm, username) }
     }
 
     @Test
     fun `signUp returns Error when repository returns Error`() = runBlocking {
+        val email = "user@test.com"
         val username = "user"
         val password = "pass"
         val passwordConfirm = "pass"
         val expectedException = AuthException.UserAlreadyExistsException
 
-        coEvery { repository.signUp(any(), any(), any()) } returns BaseResult.Error(expectedException)
+        coEvery { repository.signUpWithEmailAndPassword(any(), any(), any(), any()) } returns BaseResult.Error(expectedException)
 
-        val result = useCase.invoke(username, password, passwordConfirm)
+        val result = useCase.invoke(email, password, passwordConfirm, username)
 
         assertTrue(result is BaseResult.Error)
         result as BaseResult.Error
         assertEquals(expectedException, result.exception)
-        coVerify(exactly = 1) { repository.signUp(username, password, passwordConfirm) }
+        coVerify(exactly = 1) { repository.signUpWithEmailAndPassword(email, password, passwordConfirm, username) }
     }
 
     @Test
     fun `signUp returns Error when repository returns ConnectionException`() = runBlocking {
+        val email = "user@test.com"
         val username = "user"
         val password = "pass"
         val passwordConfirm = "pass"
         val cause = RuntimeException("Network error")
         val expectedException = CommonException.ConnectionException(cause)
 
-        coEvery { repository.signUp(any(), any(), any()) } returns BaseResult.Error(expectedException)
+        coEvery { repository.signUpWithEmailAndPassword(any(), any(), any(), any()) } returns BaseResult.Error(expectedException)
 
-        val result = useCase.invoke(username, password, passwordConfirm)
+        val result = useCase.invoke(email, password, passwordConfirm, username)
 
         assertTrue(result is BaseResult.Error)
         result as BaseResult.Error
         assertEquals(expectedException, result.exception)
-        coVerify(exactly = 1) { repository.signUp(username, password, passwordConfirm) }
+        coVerify(exactly = 1) { repository.signUpWithEmailAndPassword(email, password, passwordConfirm, username) }
     }
 }

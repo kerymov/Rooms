@@ -3,7 +3,7 @@ package com.kerymov.ui_onboarding.viewModels
 import app.cash.turbine.test
 import com.kerymov.domain_core.exceptions.CommonException
 import com.kerymov.domain_core.utils.BaseResult
-import com.kerymov.domain_onboarding.useCases.SignInUseCase
+import com.kerymov.domain_onboarding.useCases.SignInWithEmailAndPasswordUseCase
 import com.kerymov.domain_onboarding.useCases.SignUpUseCase
 import io.mockk.clearAllMocks
 import io.mockk.coEvery
@@ -41,11 +41,12 @@ class MainDispatcherRule(
 
 class AuthViewModelTest {
 
+    private val email = "user@test.com"
     private val username = "user"
     private val password = "password"
     private val passwordConfirm = "password"
 
-    private lateinit var signInUseCase: SignInUseCase
+    private lateinit var signInWithEmailAndPasswordUseCase: SignInWithEmailAndPasswordUseCase
     private lateinit var signUpUseCase: SignUpUseCase
 
     @get:Rule
@@ -53,7 +54,7 @@ class AuthViewModelTest {
 
     @Before
     fun setUp() {
-        signInUseCase = mockk()
+        signInWithEmailAndPasswordUseCase = mockk()
         signUpUseCase = mockk()
     }
 
@@ -65,15 +66,15 @@ class AuthViewModelTest {
     @Test
     fun `successful sign up updates uiState to Success`() = runTest {
         coEvery {
-            signUpUseCase.invoke(username, password, passwordConfirm)
+            signUpUseCase.invoke(email, password, passwordConfirm, username)
         } returns BaseResult.Success(Unit)
 
-        val authViewModel = AuthViewModel(signInUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
+        val authViewModel = AuthViewModel(signInWithEmailAndPasswordUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
 
         authViewModel.uiState.test {
             assertTrue(awaitItem() is AuthUiState.None)
 
-            authViewModel.signUp(username, password, password)
+            authViewModel.signUp(email, password, password, username)
             assertTrue(awaitItem() is AuthUiState.Loading)
 
             assertTrue(awaitItem() is AuthUiState.Success)
@@ -82,22 +83,22 @@ class AuthViewModelTest {
         }
 
         coVerify(exactly = 1) {
-            signUpUseCase.invoke(any(), any(), any())
+            signUpUseCase.invoke(any(), any(), any(), any())
         }
     }
 
     @Test
     fun `failed sign up updates uiState to Error`() = runTest {
         coEvery {
-            signUpUseCase.invoke(username, password, passwordConfirm)
+            signUpUseCase.invoke(email, password, passwordConfirm, username)
         } returns BaseResult.Error(CommonException.BackendException(500, "Server error"))
 
-        val authViewModel = AuthViewModel(signInUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
+        val authViewModel = AuthViewModel(signInWithEmailAndPasswordUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
 
         authViewModel.uiState.test {
             assertTrue(awaitItem() is AuthUiState.None)
 
-            authViewModel.signUp(username, password, password)
+            authViewModel.signUp(email, password, password, username)
             assertTrue(awaitItem() is AuthUiState.Loading)
 
             val latestState = awaitItem()
@@ -110,22 +111,22 @@ class AuthViewModelTest {
         }
 
         coVerify(exactly = 1) {
-            signUpUseCase.invoke(any(), any(), any())
+            signUpUseCase.invoke(any(), any(), any(), any())
         }
     }
 
     @Test
     fun `failed with exception sign up updates uiState to Error`() = runTest {
         coEvery {
-            signUpUseCase.invoke(username, password, passwordConfirm)
+            signUpUseCase.invoke(email, password, passwordConfirm, username)
         } returns BaseResult.Error(CommonException.ConnectionException(RuntimeException("Network error")))
 
-        val authViewModel = AuthViewModel(signInUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
+        val authViewModel = AuthViewModel(signInWithEmailAndPasswordUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
 
         authViewModel.uiState.test {
             assertTrue(awaitItem() is AuthUiState.None)
 
-            authViewModel.signUp(username, password, password)
+            authViewModel.signUp(email, password, password, username)
             assertTrue(awaitItem() is AuthUiState.Loading)
 
             val latestState = awaitItem()
@@ -138,22 +139,22 @@ class AuthViewModelTest {
         }
 
         coVerify(exactly = 1) {
-            signUpUseCase.invoke(any(), any(), any())
+            signUpUseCase.invoke(any(), any(), any(), any())
         }
     }
 
     @Test
     fun `successful sign in updates uiState to Success`() = runTest {
         coEvery {
-            signInUseCase.invoke(username, password)
+            signInWithEmailAndPasswordUseCase.invoke(email, password)
         } returns BaseResult.Success(Unit)
 
-        val authViewModel = AuthViewModel(signInUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
+        val authViewModel = AuthViewModel(signInWithEmailAndPasswordUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
 
         authViewModel.uiState.test {
             assertTrue(awaitItem() is AuthUiState.None)
 
-            authViewModel.signIn(username, password)
+            authViewModel.signIn(email, password)
             assertTrue(awaitItem() is AuthUiState.Loading)
 
             assertTrue(awaitItem() is AuthUiState.Success)
@@ -162,22 +163,22 @@ class AuthViewModelTest {
         }
 
         coVerify(exactly = 1) {
-            signInUseCase.invoke(any(), any())
+            signInWithEmailAndPasswordUseCase.invoke(any(), any())
         }
     }
 
     @Test
     fun `failed sign in updates uiState to Error`() = runTest {
         coEvery {
-            signInUseCase.invoke(username, password)
+            signInWithEmailAndPasswordUseCase.invoke(email, password)
         } returns BaseResult.Error(CommonException.BackendException(500, "Server error"))
 
-        val authViewModel = AuthViewModel(signInUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
+        val authViewModel = AuthViewModel(signInWithEmailAndPasswordUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
 
         authViewModel.uiState.test {
             assertTrue(awaitItem() is AuthUiState.None)
 
-            authViewModel.signIn(username, password)
+            authViewModel.signIn(email, password)
             assertTrue(awaitItem() is AuthUiState.Loading)
 
             val latestState = awaitItem()
@@ -190,22 +191,22 @@ class AuthViewModelTest {
         }
 
         coVerify(exactly = 1) {
-            signInUseCase.invoke(any(), any())
+            signInWithEmailAndPasswordUseCase.invoke(any(), any())
         }
     }
 
     @Test
     fun `failed with exception sign in updates uiState to Error`() = runTest {
         coEvery {
-            signInUseCase.invoke(username, password)
+            signInWithEmailAndPasswordUseCase.invoke(email, password)
         } returns BaseResult.Error(CommonException.ConnectionException(RuntimeException("Network error")))
 
-        val authViewModel = AuthViewModel(signInUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
+        val authViewModel = AuthViewModel(signInWithEmailAndPasswordUseCase, signUpUseCase, mainDispatcherRule.testDispatcher)
 
         authViewModel.uiState.test {
             assertTrue(awaitItem() is AuthUiState.None)
 
-            authViewModel.signIn(username, password)
+            authViewModel.signIn(email, password)
             assertTrue(awaitItem() is AuthUiState.Loading)
 
             val latestState = awaitItem()
@@ -218,7 +219,7 @@ class AuthViewModelTest {
         }
 
         coVerify(exactly = 1) {
-            signInUseCase.invoke(any(), any())
+            signInWithEmailAndPasswordUseCase.invoke(any(), any())
         }
     }
 }

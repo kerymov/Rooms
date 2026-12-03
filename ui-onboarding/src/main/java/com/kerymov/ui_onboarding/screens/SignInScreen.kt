@@ -62,7 +62,7 @@ fun SignInScreen(
 
     val uiState by authViewModel.uiState.collectAsState()
 
-    var username by rememberSaveable { mutableStateOf("") }
+    var email by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     var isPasswordVisible by rememberSaveable { mutableStateOf(false) }
 
@@ -80,7 +80,7 @@ fun SignInScreen(
             is AuthUiState.Error -> {
                 errorMessage = state.message
                 invalidFields.addAll(
-                    listOf(Field.USERNAME, Field.PASSWORD)
+                    listOf(Field.EMAIL, Field.PASSWORD)
                 )
             }
             else -> {
@@ -95,12 +95,12 @@ fun SignInScreen(
         )
     }
 
-    val usernameTextFieldHandler = TextFieldHandler(
-        value = username,
+    val emailTextFieldHandler = TextFieldHandler(
+        value = email,
         onValueChange = {
-            username = it
+            email = it
             errorMessage = null
-            invalidFields.remove(Field.USERNAME)
+            invalidFields.remove(Field.EMAIL)
         }
     )
     val passwordTextFieldHandler = TextFieldHandler(
@@ -118,9 +118,9 @@ fun SignInScreen(
         invalidFields.clear()
 
         when {
-            username.isBlank() -> {
-                invalidFields.add(Field.USERNAME)
-                errorMessage = Field.USERNAME.onEmptyErrorMessage
+            email.isBlank() -> {
+                invalidFields.add(Field.EMAIL)
+                errorMessage = Field.EMAIL.onEmptyErrorMessage
             }
             password.isBlank() -> {
                 invalidFields.add(Field.PASSWORD)
@@ -129,12 +129,12 @@ fun SignInScreen(
         }
 
         if (errorMessage.isNullOrBlank()) {
-            authViewModel.signIn(login = username, password = password)
+            authViewModel.signIn(email = email, password = password)
         }
     }
 
     SignInView(
-        usernameTextFieldHandler = usernameTextFieldHandler,
+        emailTextFieldHandler = emailTextFieldHandler,
         passwordTextFieldHandler = passwordTextFieldHandler,
         onSignInClick = onSignInClick,
         onGoToSignUpClick = onGoToSignUpClick,
@@ -146,7 +146,7 @@ fun SignInScreen(
 
 @Composable
 private fun SignInView(
-    usernameTextFieldHandler: TextFieldHandler,
+    emailTextFieldHandler: TextFieldHandler,
     passwordTextFieldHandler: TextFieldHandler,
     onSignInClick: () -> Unit,
     onGoToSignUpClick: () -> Unit,
@@ -168,7 +168,7 @@ private fun SignInView(
         contentAlignment = Alignment.Center
     ) {
         Content(
-            usernameTextFieldHandler = usernameTextFieldHandler,
+            emailTextFieldHandler = emailTextFieldHandler,
             passwordTextFieldHandler = passwordTextFieldHandler,
             onSignInClick = onSignInClick,
             onGoToSignUpClick = onGoToSignUpClick,
@@ -189,7 +189,7 @@ private fun SignInView(
 
 @Composable
 private fun Content(
-    usernameTextFieldHandler: TextFieldHandler,
+    emailTextFieldHandler: TextFieldHandler,
     passwordTextFieldHandler: TextFieldHandler,
     onSignInClick: () -> Unit,
     onGoToSignUpClick: () -> Unit,
@@ -209,7 +209,7 @@ private fun Content(
     Spacer(modifier = Modifier.height(64.dp))
 
     TextFields(
-        usernameTextFieldHandler = usernameTextFieldHandler,
+        emailTextFieldHandler = emailTextFieldHandler,
         passwordTextFieldHandler = passwordTextFieldHandler,
         invalidFields = invalidFields
     )
@@ -224,7 +224,7 @@ private fun Content(
 
 @Composable
 private fun TextFields(
-    usernameTextFieldHandler: TextFieldHandler,
+    emailTextFieldHandler: TextFieldHandler,
     passwordTextFieldHandler: TextFieldHandler,
     invalidFields: List<Field>,
 ) = Column(
@@ -232,18 +232,18 @@ private fun TextFields(
     horizontalAlignment = Alignment.CenterHorizontally,
 ) {
     BaseTextField(
-        value = usernameTextFieldHandler.value,
-        onValueChange = usernameTextFieldHandler.onValueChange,
-        placeholderText = Field.USERNAME.placeholder,
-        isError = Field.USERNAME in invalidFields,
+        value = emailTextFieldHandler.value,
+        onValueChange = emailTextFieldHandler.onValueChange,
+        placeholderText = Field.EMAIL.placeholder,
+        isError = Field.EMAIL in invalidFields,
         imeAction = ImeAction.Next,
         modifier = Modifier
             .testTag("username_field")
             .semantics {
-                contentDescription = if (Field.USERNAME in invalidFields) {
-                    "Username field with error"
+                contentDescription = if (Field.EMAIL in invalidFields) {
+                    "Email field with error"
                 } else {
-                    "Username field"
+                    "Email field"
                 }
             }
     )
@@ -309,7 +309,7 @@ private fun Buttons(
 @Preview(name = "Default")
 @Composable
 private fun SignInScreenPreview() {
-    val usernameTextFieldHandler = TextFieldHandler(
+    val emailTextFieldHandler = TextFieldHandler(
         value = "",
         onValueChange = { }
     )
@@ -322,7 +322,7 @@ private fun SignInScreenPreview() {
 
     RoomsTheme {
         SignInView(
-            usernameTextFieldHandler = usernameTextFieldHandler,
+            emailTextFieldHandler = emailTextFieldHandler,
             passwordTextFieldHandler = passwordTextFieldHandler,
             onSignInClick = { },
             onGoToSignUpClick = { },
@@ -335,8 +335,8 @@ private fun SignInScreenPreview() {
 @Preview(name = "Error")
 @Composable
 private fun SignInScreenErrorPreview() {
-    val usernameTextFieldHandler = TextFieldHandler(
-        value = "username",
+    val emailTextFieldHandler = TextFieldHandler(
+        value = "user@test.com",
         onValueChange = { }
     )
     val passwordTextFieldHandler = TextFieldHandler(
@@ -348,12 +348,12 @@ private fun SignInScreenErrorPreview() {
 
     RoomsTheme {
         SignInView(
-            usernameTextFieldHandler = usernameTextFieldHandler,
+            emailTextFieldHandler = emailTextFieldHandler,
             passwordTextFieldHandler = passwordTextFieldHandler,
             onSignInClick = { },
             onGoToSignUpClick = { },
-            errorMessage = "Invalid username",
-            invalidFields = listOf(Field.USERNAME, Field.PASSWORD)
+            errorMessage = "Invalid email or password",
+            invalidFields = listOf(Field.EMAIL, Field.PASSWORD)
         )
     }
 }

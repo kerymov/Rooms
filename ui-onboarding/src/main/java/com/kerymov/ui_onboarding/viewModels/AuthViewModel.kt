@@ -5,7 +5,8 @@ import androidx.lifecycle.viewModelScope
 import com.kerymov.domain_core.exceptions.CommonException
 import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_core.utils.coroutines.MainImmediateDispatcher
-import com.kerymov.domain_onboarding.useCases.SignInUseCase
+import com.kerymov.domain_onboarding.exceptions.AuthException
+import com.kerymov.domain_onboarding.useCases.SignInWithEmailAndPasswordUseCase
 import com.kerymov.domain_onboarding.useCases.SignUpUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineDispatcher
@@ -26,7 +27,7 @@ sealed class AuthUiState {
 
 @HiltViewModel
 class AuthViewModel @Inject constructor(
-    private val signInUseCase: SignInUseCase,
+    private val signInWithEmailAndPasswordUseCase: SignInWithEmailAndPasswordUseCase,
     private val signUpUseCase: SignUpUseCase,
     @MainImmediateDispatcher private val dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
 ): ViewModel() {
@@ -34,19 +35,28 @@ class AuthViewModel @Inject constructor(
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
 
     fun signUp(
-        login: String,
+        email: String,
         password: String,
-        passwordConfirm: String
+        passwordConfirm: String,
+        username: String
     ) {
         viewModelScope.launch(context = dispatcher) {
             _uiState.value = AuthUiState.Loading
 
-            val result = signUpUseCase.invoke(login, password, passwordConfirm)
+            val result = signUpUseCase.invoke(email, password, passwordConfirm, username)
 
             _uiState.value = when (result) {
                 is BaseResult.Success -> AuthUiState.Success
                 is BaseResult.Error -> {
                     when (val exception = result.exception) {
+                        is AuthException.UserAlreadyExistsException -> AuthUiState.Error(
+                            code = null,
+                            message = "User with this email already exists"
+                        )
+                        is AuthException.InvalidCredentialsException -> AuthUiState.Error(
+                            code = null,
+                            message = "Invalid email or password"
+                        )
                         is CommonException.ConnectionException -> AuthUiState.Error(
                             code = null,
                             message = "Network connection error"
@@ -71,18 +81,22 @@ class AuthViewModel @Inject constructor(
     }
 
     fun signIn(
-        login: String,
+        email: String,
         password: String
     ) {
         viewModelScope.launch(context = dispatcher) {
             _uiState.value = AuthUiState.Loading
 
-            val result = signInUseCase.invoke(login, password)
+            val result = signInWithEmailAndPasswordUseCase.invoke(email, password)
 
             _uiState.value = when (result) {
                 is BaseResult.Success -> AuthUiState.Success
                 is BaseResult.Error -> {
                     when (val exception = result.exception) {
+                        is AuthException.InvalidCredentialsException -> AuthUiState.Error(
+                            code = null,
+                            message = "Invalid email or password"
+                        )
                         is CommonException.ConnectionException -> AuthUiState.Error(
                             code = null,
                             message = "Network connection error"
