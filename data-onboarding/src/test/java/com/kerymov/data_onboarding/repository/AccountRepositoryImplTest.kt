@@ -6,12 +6,15 @@ import com.kerymov.data_onboarding.mappers.UserMapper
 import com.kerymov.data_onboarding.models.UserAuthResponse
 import com.kerymov.data_onboarding.models.UserSignInRequest
 import com.kerymov.data_onboarding.models.UserSignUpRequest
+import com.kerymov.domain_core.exceptions.CommonException
 import com.kerymov.domain_core.utils.BaseResult
+import com.kerymov.domain_onboarding.exceptions.AuthException
 import com.kerymov.domain_onboarding.models.User
 import io.mockk.clearAllMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
@@ -33,7 +36,12 @@ class AccountRepositoryImplTest {
         remoteAccountDataSource = mockk()
         localAccountDataSource = mockk()
         userMapper = mockk()
-        accountRepository = AccountRepositoryImpl(remoteAccountDataSource, localAccountDataSource, userMapper)
+        accountRepository = AccountRepositoryImpl(
+            remoteAccountDataSource,
+            localAccountDataSource,
+            userMapper,
+            Dispatchers.Unconfined
+        )
     }
 
     @After
@@ -42,7 +50,7 @@ class AccountRepositoryImplTest {
     }
 
     @Test
-    fun `signIn returns Success when response in successful, body and errorMessage are not null`() = runBlocking {
+    fun `signIn returns Success when response is successful and isSuccess is true`() = runBlocking {
         val username = "user"
         val password = "password"
         val token = "token"
@@ -69,10 +77,10 @@ class AccountRepositoryImplTest {
     }
 
     @Test
-    fun `signIn returns Success when response in successful, body is null but error message is not null`() = runBlocking {
+    fun `signIn returns Error with InvalidCredentialsException when response is successful but isSuccess is false and errorMessage is Invalid username`() = runBlocking {
         val username = "user"
         val password = "password"
-        val errorMessage = "Invalid credentials"
+        val errorMessage = "Invalid username"
 
         val userAuthResponse = UserAuthResponse(
             statusCode = 0,
@@ -88,8 +96,7 @@ class AccountRepositoryImplTest {
 
         assertTrue(result is BaseResult.Error)
         result as BaseResult.Error
-        assertEquals(result.code, 0)
-        assertEquals(result.message, errorMessage)
+        assertEquals(AuthException.InvalidCredentialsException, result.exception)
 
         coVerify(exactly = 1) { remoteAccountDataSource.signIn(UserSignInRequest(username, password)) }
         coVerify(exactly = 0) { localAccountDataSource.saveUser(any(), any(), any()) }
@@ -97,7 +104,7 @@ class AccountRepositoryImplTest {
     }
 
     @Test
-    fun `signIn returns Success when response in successful but body is null`() = runBlocking {
+    fun `signIn returns Error with BackendException when response is successful but body is null`() = runBlocking {
         val username = "user"
         val password = "password"
         val errorResponse = Response.success<UserAuthResponse>(null)
@@ -108,8 +115,10 @@ class AccountRepositoryImplTest {
 
         assertTrue(result is BaseResult.Error)
         result as BaseResult.Error
-        assertEquals(result.code, errorResponse.code())
-        assertEquals(result.message, errorResponse.message())
+        assertEquals(
+            CommonException.BackendException(errorResponse.code(), errorResponse.message()),
+            result.exception
+        )
 
         coVerify(exactly = 1) { remoteAccountDataSource.signIn(UserSignInRequest(username, password)) }
         coVerify(exactly = 0) { localAccountDataSource.saveUser(any(), any(), any()) }
@@ -117,7 +126,7 @@ class AccountRepositoryImplTest {
     }
 
     @Test
-    fun `signIn returns Error when response in failed`() = runBlocking {
+    fun `signIn returns Error with BackendException when response is not successful`() = runBlocking {
         val username = "user"
         val password = "password"
         val response = Response.error<UserAuthResponse>(
@@ -131,8 +140,10 @@ class AccountRepositoryImplTest {
 
         assertTrue(result is BaseResult.Error)
         result as BaseResult.Error
-        assertEquals(result.code, response.code())
-        assertEquals(result.message, response.message())
+        assertEquals(
+            CommonException.BackendException(400, response.message()),
+            result.exception
+        )
 
         coVerify(exactly = 1) { remoteAccountDataSource.signIn(UserSignInRequest(username, password)) }
         coVerify(exactly = 0) { localAccountDataSource.saveUser(any(), any(), any()) }
@@ -140,7 +151,7 @@ class AccountRepositoryImplTest {
     }
 
     @Test
-    fun `signIn returns Exception if exception was thrown`() = runBlocking {
+    fun `signIn returns Error with ConnectionException if exception was thrown`() = runBlocking {
         val username = "user"
         val password = "password"
         val exception = RuntimeException("Network error")
@@ -149,9 +160,12 @@ class AccountRepositoryImplTest {
 
         val result = accountRepository.signIn(username, password)
 
-        assertTrue(result is BaseResult.Exception)
-        result as BaseResult.Exception
-        assertEquals(result.message, exception.message)
+        assertTrue(result is BaseResult.Error)
+        result as BaseResult.Error
+        assertEquals(
+            CommonException.ConnectionException(exception),
+            result.exception
+        )
 
         coVerify(exactly = 1) { remoteAccountDataSource.signIn(UserSignInRequest(username, password)) }
         coVerify(exactly = 0) { localAccountDataSource.saveUser(any(), any(), any()) }
@@ -159,7 +173,7 @@ class AccountRepositoryImplTest {
     }
 
     @Test
-    fun `signUp returns Success when response is successful and body has no errorMessage`() = runBlocking {
+    fun `signUp returns Success when response is successful and isSuccess is true`() = runBlocking {
         val username = "user"
         val password = "password"
         val passwordConfirm = "password"
@@ -189,11 +203,11 @@ class AccountRepositoryImplTest {
     }
 
     @Test
-    fun `signUp returns Error when response is successful and body has errorMessage`() = runBlocking {
+    fun `signUp returns Error with UserAlreadyExistsException when response is successful and errorMessage is Provided username already registered`() = runBlocking {
         val username = "user"
         val password = "password"
         val passwordConfirm = "password"
-        val errorMessage = "User already exists"
+        val errorMessage = "Provided username already registered"
         val userAuthResponse = UserAuthResponse(
             statusCode = 409,
             isSuccess = false,
@@ -209,15 +223,14 @@ class AccountRepositoryImplTest {
 
         assertTrue(result is BaseResult.Error)
         result as BaseResult.Error
-        assertEquals(409, result.code)
-        assertEquals(errorMessage, result.message)
+        assertEquals(AuthException.UserAlreadyExistsException, result.exception)
         coVerify(exactly = 1) { remoteAccountDataSource.signUp(UserSignUpRequest(username, password, passwordConfirm)) }
         coVerify(exactly = 0) { userMapper.mapToDomain(any()) }
         coVerify(exactly = 0) { localAccountDataSource.saveUser(any(), any(), any()) }
     }
 
     @Test
-    fun `signUp returns Error when response is successful but body is null`() = runBlocking {
+    fun `signUp returns Error with BackendException when response is successful but body is null`() = runBlocking {
         val username = "user"
         val password = "password"
         val passwordConfirm = "password"
@@ -228,15 +241,17 @@ class AccountRepositoryImplTest {
 
         assertTrue(result is BaseResult.Error)
         result as BaseResult.Error
-        assertEquals(response.code(), result.code)
-        assertEquals(response.message(), result.message)
+        assertEquals(
+            CommonException.BackendException(response.code(), response.message()),
+            result.exception
+        )
         coVerify(exactly = 1) { remoteAccountDataSource.signUp(UserSignUpRequest(username, password, passwordConfirm)) }
         coVerify(exactly = 0) { userMapper.mapToDomain(any()) }
         coVerify(exactly = 0) { localAccountDataSource.saveUser(any(), any(), any()) }
     }
 
     @Test
-    fun `signUp returns Error when response is not successful`() = runBlocking {
+    fun `signUp returns Error with BackendException when response is not successful`() = runBlocking {
         val username = "user"
         val password = "password"
         val passwordConfirm = "password"
@@ -250,15 +265,17 @@ class AccountRepositoryImplTest {
 
         assertTrue(result is BaseResult.Error)
         result as BaseResult.Error
-        assertEquals(response.code(), result.code)
-        assertEquals(response.message(), result.message)
+        assertEquals(
+            CommonException.BackendException(400, response.message()),
+            result.exception
+        )
         coVerify(exactly = 1) { remoteAccountDataSource.signUp(UserSignUpRequest(username, password, passwordConfirm)) }
         coVerify(exactly = 0) { userMapper.mapToDomain(any()) }
         coVerify(exactly = 0) { localAccountDataSource.saveUser(any(), any(), any()) }
     }
 
     @Test
-    fun `signUp returns Exception when remoteDataSource throws exception`() = runBlocking {
+    fun `signUp returns Error with ConnectionException when remoteDataSource throws exception`() = runBlocking {
         val username = "user"
         val password = "password"
         val passwordConfirm = "password"
@@ -267,9 +284,12 @@ class AccountRepositoryImplTest {
 
         val result = accountRepository.signUp(username, password, passwordConfirm)
 
-        assertTrue(result is BaseResult.Exception)
-        result as BaseResult.Exception
-        assertEquals(exception.message, result.message)
+        assertTrue(result is BaseResult.Error)
+        result as BaseResult.Error
+        assertEquals(
+            CommonException.ConnectionException(exception),
+            result.exception
+        )
         coVerify(exactly = 1) { remoteAccountDataSource.signUp(UserSignUpRequest(username, password, passwordConfirm)) }
         coVerify(exactly = 0) { userMapper.mapToDomain(any()) }
         coVerify(exactly = 0) { localAccountDataSource.saveUser(any(), any(), any()) }

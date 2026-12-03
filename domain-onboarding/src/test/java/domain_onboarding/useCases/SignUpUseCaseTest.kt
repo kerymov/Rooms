@@ -1,6 +1,8 @@
 package domain_onboarding.useCases
 
+import com.kerymov.domain_core.exceptions.CommonException
 import com.kerymov.domain_core.utils.BaseResult
+import com.kerymov.domain_onboarding.exceptions.AuthException
 import com.kerymov.domain_onboarding.repository.AccountRepository
 import com.kerymov.domain_onboarding.useCases.SignUpUseCase
 import io.mockk.clearAllMocks
@@ -49,32 +51,33 @@ class SignUpUseCaseTest {
         val username = "user"
         val password = "pass"
         val passwordConfirm = "pass"
+        val expectedException = AuthException.UserAlreadyExistsException
 
-        coEvery { repository.signUp(any(), any(), any()) } returns BaseResult.Error(400, "Bad Request")
+        coEvery { repository.signUp(any(), any(), any()) } returns BaseResult.Error(expectedException)
 
         val result = useCase.invoke(username, password, passwordConfirm)
 
         assertTrue(result is BaseResult.Error)
         result as BaseResult.Error
-        assertEquals(result.code, 400)
-        assertEquals(result.message, "Bad Request")
+        assertEquals(expectedException, result.exception)
         coVerify(exactly = 1) { repository.signUp(username, password, passwordConfirm) }
     }
 
     @Test
-    fun `signUp returns Exception when repository returns Exception`() = runBlocking {
+    fun `signUp returns Error when repository returns ConnectionException`() = runBlocking {
         val username = "user"
         val password = "pass"
         val passwordConfirm = "pass"
+        val cause = RuntimeException("Network error")
+        val expectedException = CommonException.ConnectionException(cause)
 
-        val errorMessage = "Network error"
-        coEvery { repository.signUp(any(), any(), any()) } returns BaseResult.Exception(errorMessage)
+        coEvery { repository.signUp(any(), any(), any()) } returns BaseResult.Error(expectedException)
 
         val result = useCase.invoke(username, password, passwordConfirm)
 
-        assertTrue(result is BaseResult.Exception)
-        result as BaseResult.Exception
-        assertEquals(result.message, errorMessage)
+        assertTrue(result is BaseResult.Error)
+        result as BaseResult.Error
+        assertEquals(expectedException, result.exception)
         coVerify(exactly = 1) { repository.signUp(username, password, passwordConfirm) }
     }
 }
