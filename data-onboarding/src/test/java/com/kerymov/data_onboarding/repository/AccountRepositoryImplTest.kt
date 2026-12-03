@@ -69,8 +69,9 @@ class AccountRepositoryImplTest {
     fun `signIn returns Error with InvalidCredentialsException on FirebaseAuthInvalidCredentialsException`() = runBlocking {
         val email = "user@test.com"
         val password = "password"
+        val exception = mockk<FirebaseAuthInvalidCredentialsException>()
 
-        coEvery { remoteAccountDataSource.signIn(email, password) } throws FirebaseAuthInvalidCredentialsException("400", "Invalid credentials")
+        coEvery { remoteAccountDataSource.signIn(email, password) } throws exception
 
         val result = accountRepository.signInWithEmailAndPassword(email, password)
 
@@ -109,8 +110,9 @@ class AccountRepositoryImplTest {
         val password = "password"
         val passwordConfirm = "password"
         val username = "Username"
+        val exception = mockk<FirebaseAuthUserCollisionException>()
 
-        coEvery { remoteAccountDataSource.signUp(email, password, username) } throws FirebaseAuthUserCollisionException("409", "User exists")
+        coEvery { remoteAccountDataSource.signUp(email, password, username) } throws exception
 
         val result = accountRepository.signUpWithEmailAndPassword(email, password, passwordConfirm, username)
 
