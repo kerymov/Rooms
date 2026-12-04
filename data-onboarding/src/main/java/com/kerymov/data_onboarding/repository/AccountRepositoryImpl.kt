@@ -1,15 +1,15 @@
 package com.kerymov.data_onboarding.repository
 
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthInvalidUserException
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
+import com.google.firebase.auth.FirebaseAuthWeakPasswordException
 import com.kerymov.data_onboarding.dataSources.LocalAccountDataSource
 import com.kerymov.data_onboarding.dataSources.RemoteAccountDataSource
-import com.kerymov.data_onboarding.models.UserSignInRequest
-import com.kerymov.data_onboarding.models.UserSignUpRequest
-import com.kerymov.data_onboarding.mappers.UserMapper
 import com.kerymov.domain_core.exceptions.CommonException
 import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_core.utils.coroutines.IoDispatcher
 import com.kerymov.domain_onboarding.exceptions.AuthException
-import com.kerymov.domain_onboarding.models.User
 import com.kerymov.domain_onboarding.repository.AccountRepository
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -18,99 +18,70 @@ import kotlinx.coroutines.withContext
 class AccountRepositoryImpl(
     private val remoteDataSource: RemoteAccountDataSource,
     private val localAccountDataSource: LocalAccountDataSource,
-    private val mapper: UserMapper,
     @IoDispatcher private val dispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : AccountRepository {
 
-    override suspend fun signIn(username: String, password: String): BaseResult<Unit> {
-        val userSignInRequest = UserSignInRequest(username, password)
-
+    override suspend fun signInWithEmailAndPassword(email: String, password: String): BaseResult<Unit> {
         return withContext(dispatcher) {
             try {
-                val response = remoteDataSource.signIn(userSignInRequest)
-                val body = response.body()
-                if (response.isSuccessful && body != null) {
-                    if (body.isSuccess) {
-                        val user = mapper.mapToDomain(body)
-                        saveUser(user)
+                val authResult = remoteDataSource.signIn(email, password)
+                val firebaseUser = authResult.user
+                val token = remoteDataSource.getIdToken()
 
-                        BaseResult.Success(Unit)
-                    } else {
-                        when (body.errorMessage) {
-                            "Invalid username", "Invalid password" -> BaseResult.Error(
-                                exception = AuthException.InvalidCredentialsException
-                            )
-
-                            else -> BaseResult.Error(
-                                exception = CommonException.UnknownException
-                            )
-                        }
-                    }
+                if (firebaseUser != null && token != null) {
+                    val username = firebaseUser.displayName.takeUnless { it.isNullOrBlank() }
+                        ?: firebaseUser.email
+                        ?: ""
+                    saveUser(username = username, token = token, expiresIn = 3600)
+                    BaseResult.Success(Unit)
                 } else {
-                    BaseResult.Error(
-                        exception = CommonException.BackendException(
-                            statusCode = response.code(),
-                            message = response.message()
-                        )
-                    )
+                    BaseResult.Error(CommonException.UnknownException)
                 }
+            } catch (e: FirebaseAuthInvalidCredentialsException) {
+                BaseResult.Error(AuthException.InvalidCredentialsException)
+            } catch (e: FirebaseAuthInvalidUserException) {
+                BaseResult.Error(AuthException.InvalidCredentialsException)
             } catch (e: Exception) {
-                BaseResult.Error(
-                    exception = CommonException.ConnectionException(e)
-                )
+                BaseResult.Error(CommonException.ConnectionException(e))
             }
         }
     }
 
-    override suspend fun signUp(
-        username: String,
+    override suspend fun signUpWithEmailAndPassword(
+        email: String,
         password: String,
-        passwordConfirm: String
+        passwordConfirm: String,
+        username: String
     ): BaseResult<Unit> {
-        val userSignUpRequest = UserSignUpRequest(username, password, passwordConfirm)
-
         return withContext(dispatcher) {
             try {
-                val response = remoteDataSource.signUp(userSignUpRequest)
-                val body = response.body()
+                val authResult = remoteDataSource.signUp(email, password, username)
+                val firebaseUser = authResult.user
+                val token = remoteDataSource.getIdToken()
 
-                if (response.isSuccessful && body != null) {
-                    if (body.isSuccess) {
-                        val user = mapper.mapToDomain(body)
-                        saveUser(user)
-
-                        BaseResult.Success(Unit)
-                    } else {
-                        when (body.errorMessage) {
-                            "Provided username already registered" -> BaseResult.Error(
-                                exception = AuthException.UserAlreadyExistsException
-                            )
-                            else -> BaseResult.Error(
-                                exception = CommonException.UnknownException
-                            )
-                        }
-                    }
+                if (firebaseUser != null && token != null) {
+                    val displayName = username.ifBlank { firebaseUser.email ?: "" }
+                    saveUser(username = displayName, token = token, expiresIn = 3600)
+                    BaseResult.Success(Unit)
                 } else {
-                    BaseResult.Error(
-                        exception = CommonException.BackendException(
-                            statusCode = response.code(),
-                            message = response.message()
-                        )
-                    )
+                    BaseResult.Error(CommonException.UnknownException)
                 }
+            } catch (e: FirebaseAuthUserCollisionException) {
+                BaseResult.Error(AuthException.UserAlreadyExistsException)
+            } catch (e: FirebaseAuthWeakPasswordException) {
+                BaseResult.Error(AuthException.InvalidCredentialsException)
             } catch (e: Exception) {
-                BaseResult.Error(
-                    exception = CommonException.ConnectionException(e)
-                )
+                BaseResult.Error(CommonException.ConnectionException(e))
             }
         }
     }
 
-    private suspend fun saveUser(user: User) {
+    private suspend fun saveUser(username: String, token: String, expiresIn: Int) {
         localAccountDataSource.saveUser(
-            username = user.username,
-            authToken = user.token,
-            expiresIn = user.expiresIn
+            username = username,
+            authToken = token,
+            expiresIn = expiresIn
         )
     }
 }
+

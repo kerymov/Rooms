@@ -4,7 +4,7 @@ import com.kerymov.domain_core.exceptions.CommonException
 import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_onboarding.exceptions.AuthException
 import com.kerymov.domain_onboarding.repository.AccountRepository
-import com.kerymov.domain_onboarding.useCases.SignInUseCase
+import com.kerymov.domain_onboarding.useCases.SignInWithEmailAndPasswordUseCase
 import io.mockk.clearAllMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -16,14 +16,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
-class SignInUseCaseTest {
+class SignInWithEmailAndPasswordUseCaseTest {
     private lateinit var repository: AccountRepository
-    private lateinit var useCase: SignInUseCase
+    private lateinit var useCase: SignInWithEmailAndPasswordUseCase
 
     @Before
     fun setUp() {
         repository = mockk()
-        useCase = SignInUseCase(repository)
+        useCase = SignInWithEmailAndPasswordUseCase(repository)
     }
 
     @After
@@ -36,12 +36,12 @@ class SignInUseCaseTest {
         val username = "user"
         val password = "pass"
 
-        coEvery { repository.signIn(any(), any()) } returns BaseResult.Success(Unit)
+        coEvery { repository.signInWithEmailAndPassword(any(), any()) } returns BaseResult.Success(Unit)
 
         val result = useCase.invoke(username, password)
 
         assertTrue(result is BaseResult.Success)
-        coVerify(exactly = 1) { repository.signIn(username, password) }
+        coVerify(exactly = 1) { repository.signInWithEmailAndPassword(username, password) }
     }
 
     @Test
@@ -50,14 +50,14 @@ class SignInUseCaseTest {
         val password = "pass"
         val expectedException = AuthException.InvalidCredentialsException
 
-        coEvery { repository.signIn(any(), any()) } returns BaseResult.Error(expectedException)
+        coEvery { repository.signInWithEmailAndPassword(any(), any()) } returns BaseResult.Error(expectedException)
 
         val result = useCase.invoke(username, password)
 
         assertTrue(result is BaseResult.Error)
         result as BaseResult.Error
         assertEquals(expectedException, result.exception)
-        coVerify(exactly = 1) { repository.signIn(username, password) }
+        coVerify(exactly = 1) { repository.signInWithEmailAndPassword(username, password) }
     }
 
     @Test
@@ -67,13 +67,13 @@ class SignInUseCaseTest {
         val cause = RuntimeException("Network error")
         val expectedException = CommonException.ConnectionException(cause)
 
-        coEvery { repository.signIn(any(), any()) } returns BaseResult.Error(expectedException)
+        coEvery { repository.signInWithEmailAndPassword(any(), any()) } returns BaseResult.Error(expectedException)
 
         val result = useCase.invoke(username, password)
 
         assertTrue(result is BaseResult.Error)
         result as BaseResult.Error
         assertEquals(expectedException, result.exception)
-        coVerify(exactly = 1) { repository.signIn(username, password) }
+        coVerify(exactly = 1) { repository.signInWithEmailAndPassword(username, password) }
     }
 }

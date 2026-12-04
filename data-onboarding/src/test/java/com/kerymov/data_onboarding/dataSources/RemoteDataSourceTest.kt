@@ -1,28 +1,26 @@
 package com.kerymov.data_onboarding.dataSources
 
-import com.kerymov.data_onboarding.models.UserAuthResponse
-import com.kerymov.data_onboarding.models.UserSignInRequest
-import com.kerymov.data_onboarding.service.AccountApi
+import com.google.android.gms.tasks.Task
+import com.google.firebase.auth.AuthResult
+import com.google.firebase.auth.FirebaseAuth
 import io.mockk.clearAllMocks
-import io.mockk.coEvery
+import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import retrofit2.Response
 
 class RemoteDataSourceTest {
 
-    private lateinit var accountApi: AccountApi
+    private lateinit var firebaseAuth: FirebaseAuth
     private lateinit var remoteAccountDataSource: RemoteAccountDataSource
 
     @Before
     fun setUp() {
-        accountApi = mockk()
-        remoteAccountDataSource = RemoteAccountDataSource(accountApi)
+        firebaseAuth = mockk()
+        remoteAccountDataSource = RemoteAccountDataSource(firebaseAuth)
     }
 
     @After
@@ -31,21 +29,21 @@ class RemoteDataSourceTest {
     }
 
     @Test
-    fun `signIn returns response from api`() = runBlocking {
-        val request = UserSignInRequest("user", "password")
-        val expectedResponse = UserAuthResponse(
-            errorMessage = null,
-            expiresIn = 168,
-            isSuccess = true,
-            statusCode = 200,
-            token = "token",
-            username = "user"
-        )
-        coEvery { accountApi.signIn(request) } returns Response.success(expectedResponse)
+    fun `signIn calls firebaseAuth`() = runBlocking {
+        val email = "user@test.com"
+        val password = "password"
+        val expectedResult = mockk<AuthResult>()
+        val task = mockk<Task<AuthResult>>()
 
-        val response = remoteAccountDataSource.signIn(request)
+        every { firebaseAuth.signInWithEmailAndPassword(email, password) } returns task
+        every { task.isComplete } returns true
+        every { task.isCanceled } returns false
+        every { task.isSuccessful } returns true
+        every { task.result } returns expectedResult
+        every { task.exception } returns null
 
-        assertTrue(response.isSuccessful)
-        assertEquals(expectedResponse, response.body())
+        val result = remoteAccountDataSource.signIn(email, password)
+
+        assertEquals(expectedResult, result)
     }
 }

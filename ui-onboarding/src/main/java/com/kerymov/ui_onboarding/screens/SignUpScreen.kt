@@ -61,6 +61,7 @@ fun SignUpScreen(
 
     val uiState by authViewModel.uiState.collectAsState()
 
+    var email by rememberSaveable { mutableStateOf("") }
     var username by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     var repeatedPassword by rememberSaveable { mutableStateOf("") }
@@ -81,7 +82,7 @@ fun SignUpScreen(
             is AuthUiState.Error -> {
                 errorMessage = state.message
                 invalidFields.addAll(
-                    listOf(Field.PASSWORD, Field.REPEAT_PASSWORD, Field.REPEAT_PASSWORD)
+                    listOf(Field.EMAIL, Field.USERNAME, Field.PASSWORD, Field.REPEAT_PASSWORD)
                 )
             }
             else -> {
@@ -96,6 +97,14 @@ fun SignUpScreen(
         )
     }
 
+    val emailTextFieldHandler = TextFieldHandler(
+        value = email,
+        onValueChange = {
+            email = it
+            errorMessage = null
+            invalidFields.remove(Field.EMAIL)
+        }
+    )
     val usernameTextFieldHandler = TextFieldHandler(
         value = username,
         onValueChange = {
@@ -129,6 +138,10 @@ fun SignUpScreen(
         invalidFields.clear()
 
         when {
+            email.isBlank() -> {
+                invalidFields.add(Field.EMAIL)
+                errorMessage = Field.EMAIL.onEmptyErrorMessage
+            }
             username.isBlank() -> {
                 invalidFields.add(Field.USERNAME)
                 errorMessage = Field.USERNAME.onEmptyErrorMessage
@@ -148,11 +161,17 @@ fun SignUpScreen(
         }
 
         if (errorMessage.isNullOrBlank()) {
-            authViewModel.signUp(username, password, repeatedPassword)
+            authViewModel.signUp(
+                email = email,
+                password = password,
+                passwordConfirm = repeatedPassword,
+                username = username
+            )
         }
     }
 
     SignUpView(
+        emailTextFieldHandler = emailTextFieldHandler,
         usernameTextFieldHandler = usernameTextFieldHandler,
         passwordTextFieldHandler = passwordTextFieldHandler,
         repeatedPasswordTextFieldHandler = repeatedPasswordTextFieldHandler,
@@ -166,6 +185,7 @@ fun SignUpScreen(
 
 @Composable
 private fun SignUpView(
+    emailTextFieldHandler: TextFieldHandler,
     usernameTextFieldHandler: TextFieldHandler,
     passwordTextFieldHandler: TextFieldHandler,
     repeatedPasswordTextFieldHandler: TextFieldHandler,
@@ -189,6 +209,7 @@ private fun SignUpView(
         contentAlignment = Alignment.Center
     ) {
         Content(
+            emailTextFieldHandler = emailTextFieldHandler,
             usernameTextFieldHandler = usernameTextFieldHandler,
             passwordTextFieldHandler = passwordTextFieldHandler,
             repeatedPasswordTextFieldHandler = repeatedPasswordTextFieldHandler,
@@ -211,6 +232,7 @@ private fun SignUpView(
 
 @Composable
 private fun Content(
+    emailTextFieldHandler: TextFieldHandler,
     usernameTextFieldHandler: TextFieldHandler,
     passwordTextFieldHandler: TextFieldHandler,
     repeatedPasswordTextFieldHandler: TextFieldHandler,
@@ -229,16 +251,17 @@ private fun Content(
 ) {
     Logo(Modifier.testTag("logo"))
 
-    Spacer(modifier = Modifier.height(64.dp))
+    Spacer(modifier = Modifier.height(48.dp))
 
     TextFields(
+        emailTextFieldHandler = emailTextFieldHandler,
         usernameTextFieldHandler = usernameTextFieldHandler,
         passwordTextFieldHandler = passwordTextFieldHandler,
         repeatedPasswordTextFieldHandler = repeatedPasswordTextFieldHandler,
         invalidFields = invalidFields
     )
 
-    Spacer(modifier = Modifier.height(48.dp))
+    Spacer(modifier = Modifier.height(36.dp))
 
     Buttons(
         onSignUpClick = onSignUpClick,
@@ -248,6 +271,7 @@ private fun Content(
 
 @Composable
 private fun TextFields(
+    emailTextFieldHandler: TextFieldHandler,
     usernameTextFieldHandler: TextFieldHandler,
     passwordTextFieldHandler: TextFieldHandler,
     repeatedPasswordTextFieldHandler: TextFieldHandler,
@@ -256,6 +280,22 @@ private fun TextFields(
     verticalArrangement = Arrangement.spacedBy(16.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
 ) {
+    BaseTextField(
+        value = emailTextFieldHandler.value,
+        onValueChange = emailTextFieldHandler.onValueChange,
+        placeholderText = Field.EMAIL.placeholder,
+        isError = Field.EMAIL in invalidFields,
+        imeAction = ImeAction.Next,
+        modifier = Modifier
+            .testTag("email_field")
+            .semantics {
+                contentDescription = if (Field.EMAIL in invalidFields) {
+                    "Email field with error"
+                } else {
+                    "Email field"
+                }
+            }
+    )
     BaseTextField(
         value = usernameTextFieldHandler.value,
         onValueChange = usernameTextFieldHandler.onValueChange,
@@ -351,6 +391,10 @@ private fun Buttons(
 @Preview(name = "Default")
 @Composable
 private fun SignUpScreenPreview() {
+    val emailTextFieldHandler = TextFieldHandler(
+        value = "",
+        onValueChange = { }
+    )
     val usernameTextFieldHandler = TextFieldHandler(
         value = "",
         onValueChange = { }
@@ -370,6 +414,7 @@ private fun SignUpScreenPreview() {
 
     RoomsTheme {
         SignUpView(
+            emailTextFieldHandler = emailTextFieldHandler,
             usernameTextFieldHandler = usernameTextFieldHandler,
             passwordTextFieldHandler = passwordTextFieldHandler,
             repeatedPasswordTextFieldHandler = repeatedPasswordTextFieldHandler,
@@ -384,6 +429,10 @@ private fun SignUpScreenPreview() {
 @Preview(name = "Error")
 @Composable
 private fun SignUpScreenErrorPreview() {
+    val emailTextFieldHandler = TextFieldHandler(
+        value = "user@test.com",
+        onValueChange = { }
+    )
     val usernameTextFieldHandler = TextFieldHandler(
         value = "username",
         onValueChange = { }
@@ -403,13 +452,14 @@ private fun SignUpScreenErrorPreview() {
 
     RoomsTheme {
         SignUpView(
+            emailTextFieldHandler = emailTextFieldHandler,
             usernameTextFieldHandler = usernameTextFieldHandler,
             passwordTextFieldHandler = passwordTextFieldHandler,
             repeatedPasswordTextFieldHandler = repeatedPasswordTextFieldHandler,
             onSignUpClick = { },
             onGoToSignInClick = { },
-            errorMessage = "Provided username already registered",
-            invalidFields = listOf(Field.USERNAME, Field.PASSWORD, Field.REPEAT_PASSWORD)
+            errorMessage = "User with this email already exists",
+            invalidFields = listOf(Field.EMAIL, Field.USERNAME, Field.PASSWORD, Field.REPEAT_PASSWORD)
         )
     }
 }
