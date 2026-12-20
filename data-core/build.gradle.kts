@@ -38,6 +38,9 @@ dependencies {
     implementation(project(":network-core"))
     implementation(project(":domain-core"))
 
+    implementation(platform(libs.firebase.bom))
+    implementation(libs.firebase.auth)
+
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.kotlinx.serialization.json)
 

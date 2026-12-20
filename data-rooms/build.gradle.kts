@@ -43,6 +43,9 @@ dependencies {
 
     implementation(libs.kotlinx.coroutines.core)
 
+    implementation(platform(libs.firebase.bom))
+    implementation(libs.firebase.firestore)
+
     implementation(libs.squareup.retrofit2.retrofit)
     implementation(libs.squareup.retrofit2.converter.gson)
 
