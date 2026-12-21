@@ -5,6 +5,7 @@ import com.kerymov.data_common_speedcubing.models.SolveDto
 import com.kerymov.data_room.models.NewSolveResultDto
 import com.kerymov.domain_core.auth.AuthTokenProvider
 import com.microsoft.signalr.HubConnectionBuilder
+import com.microsoft.signalr.HubConnectionState
 import io.reactivex.rxjava3.core.Single
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -29,7 +30,7 @@ class RoomService(tokenProvider: AuthTokenProvider) {
     }
 
     val newUsers: Flow<String> = callbackFlow {
-        connection.on(
+        val subscription = connection.on(
             Method.FETCH_NEW_USER.raw,
             { username ->
                 trySend(username)
@@ -37,34 +38,34 @@ class RoomService(tokenProvider: AuthTokenProvider) {
             String::class.java,
         )
         awaitClose {
-            connection.stop()
+            subscription.unsubscribe()
         }
     }
 
     val leftUsers: Flow<String> = callbackFlow {
-        connection.on(
+        val subscription = connection.on(
             Method.FETCH_USER_LEFT.raw,
             { username -> trySend(username) },
             String::class.java,
         )
         awaitClose {
-            connection.stop()
+            subscription.unsubscribe()
         }
     }
 
     val results: Flow<ResultDto> = callbackFlow {
-        connection.on(
+        val subscription = connection.on(
             Method.FETCH_AND_SEND_NEW_RESULT.raw,
             { result -> trySend(result) },
             ResultDto::class.java,
         )
         awaitClose {
-            connection.stop()
+            subscription.unsubscribe()
         }
     }
 
     val finishedSolves: Flow<SolveDto> = callbackFlow {
-        connection.on(
+        val subscription = connection.on(
             Method.FETCH_FINISHED_SOLVE.raw,
             { solve ->
                 trySend(solve)
@@ -72,26 +73,38 @@ class RoomService(tokenProvider: AuthTokenProvider) {
             SolveDto::class.java
         )
         awaitClose {
-            connection.stop()
+            subscription.unsubscribe()
         }
     }
 
     fun joinRoom(roomName: String, onComplete: () -> Unit) {
-        connection
-            .start()
-            .doOnComplete {
-                connection.invoke(Method.SEND_JOIN_ROOM.raw, roomName)
-                onComplete()
+        try {
+            if (connection.connectionState == HubConnectionState.DISCONNECTED) {
+                connection.start().blockingAwait()
             }
-            .blockingAwait();
+            connection.invoke(Method.SEND_JOIN_ROOM.raw, roomName).blockingAwait()
+            onComplete()
+        } catch (_: Exception) {
+            // Avoid crashing caller thread on connection/invocation errors
+        }
     }
 
     fun leaveRoom(roomName: String) {
-        connection.invoke(Method.SEND_LEAVE_ROOM.raw, roomName)
-            .doOnComplete {
-                connection.stop()
+        try {
+            if (connection.connectionState == HubConnectionState.CONNECTED) {
+                connection.invoke(Method.SEND_LEAVE_ROOM.raw, roomName).blockingAwait()
             }
-            .blockingAwait()
+        } catch (_: Exception) {
+            // Ignore leave invocation errors
+        } finally {
+            try {
+                if (connection.connectionState != HubConnectionState.DISCONNECTED) {
+                    connection.stop().blockingAwait()
+                }
+            } catch (_: Exception) {
+                // Ignore stop errors
+            }
+        }
     }
 
     fun askForNewSolve(roomId: String) {
