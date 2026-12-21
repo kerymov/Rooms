@@ -10,9 +10,9 @@ class LoginRoomUseCase @Inject constructor(
 ) {
 
     suspend fun invoke(
-        name: String,
+        roomId: String,
         password: String? = null,
     ): BaseResult<RoomDetails> {
-        return repository.loginRoom(name = name, password = password)
+        return repository.loginRoom(roomId = roomId, password = password)
     }
 }

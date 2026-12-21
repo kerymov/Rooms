@@ -5,11 +5,11 @@ import com.kerymov.domain_common_speedcubing.models.Solve
 data class RoomDetails(
     val id: String,
     val name: String,
+    val administratorUid: String,
     val administratorName: String,
-    val cachedScrambles: List<String>,
-    val connectedUserNames: List<String>,
-    val wasOnceConnectedUserNames: List<String>,
-    val password: String?,
-    val solves: List<Solve>,
+    val cachedScrambles: List<String> = emptyList(),
+    val connectedUserNames: List<String> = emptyList(),
+    val wasOnceConnectedUserNames: List<String> = emptyList(),
+    val solves: List<Solve> = emptyList(),
     val settings: RoomSettings,
 )
