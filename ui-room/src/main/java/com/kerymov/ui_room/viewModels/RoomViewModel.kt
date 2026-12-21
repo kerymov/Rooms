@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.kerymov.domain_common_speedcubing.utils.PenaltyManager
 import com.kerymov.ui_common_speedcubing.utils.TimerPenaltyManager
+import com.kerymov.domain_core.utils.coroutines.IoDispatcher
 import com.kerymov.domain_room.useCases.AskForNewSolveUseCase
 import com.kerymov.domain_room.useCases.GetFinishedSolvesUseCase
 import com.kerymov.domain_room.useCases.GetLeftUsersUseCase
@@ -30,8 +31,10 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -125,6 +128,7 @@ class RoomViewModel @AssistedInject constructor(
     private val getNewResultsUseCase: GetNewResultsUseCase,
     private val sendSolveResultUseCase: SendSolveResultUseCase,
     private val askForNewSolveUseCase: AskForNewSolveUseCase,
+    @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(RoomUiState(roomDetails))
@@ -156,7 +160,7 @@ class RoomViewModel @AssistedInject constructor(
         }
     }
 
-    fun sendSolveResult() = viewModelScope.launch(Dispatchers.IO) {
+    fun sendSolveResult() = viewModelScope.launch(ioDispatcher) {
         val result = with(_uiState.value) {
             val (timeInMilliseconds, penalty) = when (timerMode) {
                 TimerMode.TIMER -> timerState.timeInMilliseconds to timerState.penalty
@@ -181,20 +185,22 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     private fun joinRoom(roomName: String, onComplete: () -> Unit) =
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             joinRoomUseCase.invoke(roomName, onComplete)
         }
 
-    private fun leaveRoom(roomName: String) = viewModelScope.launch(Dispatchers.IO) {
-        leaveRoomUseCase.invoke(roomName)
+    private fun leaveRoom(roomName: String) {
+        CoroutineScope(SupervisorJob() + ioDispatcher).launch {
+            leaveRoomUseCase.invoke(roomName)
+        }
     }
 
-    private fun askForNewSolve(roomId: String) = viewModelScope.launch(Dispatchers.IO) {
+    private fun askForNewSolve(roomId: String) = viewModelScope.launch(ioDispatcher) {
         askForNewSolveUseCase.invoke(roomId)
     }
 
     private fun getNewUsers() {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             getNewUsersUseCase.invoke()
                 .collect { user ->
                     val currentUsers = _uiState.value.users
@@ -212,7 +218,7 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     private fun getLeftUsers() {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             getLeftUsersUseCase.invoke()
                 .collect { user ->
                     val currentUsers = _uiState.value.users
@@ -224,7 +230,7 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     private fun getFinishedSolves() {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             getFinishedSolvesUseCase.invoke()
                 .collect { solve ->
                     val finishedSolves = _uiState.value.solves
@@ -240,7 +246,7 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     private fun getNewResults() {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             getNewResultsUseCase.invoke()
                 .collect { result ->
                     _uiState.update { uiState ->
@@ -380,6 +386,8 @@ class RoomViewModel @AssistedInject constructor(
 
     override fun onCleared() {
         super.onCleared()
+        timerJob?.cancel()
+        timerRunner.stop()
         leaveRoom(roomName = roomDetails.name)
     }
 

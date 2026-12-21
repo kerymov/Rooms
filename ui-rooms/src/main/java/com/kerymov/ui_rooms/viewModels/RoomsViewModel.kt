@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.kerymov.domain_core.exceptions.CommonException
 import com.kerymov.domain_core.utils.BaseResult
+import com.kerymov.domain_core.utils.coroutines.IoDispatcher
 import com.kerymov.domain_rooms.exceptions.RoomsException
 import com.kerymov.domain_rooms.useCases.CreateRoomUseCase
 import com.kerymov.domain_rooms.useCases.DeleteRoomUseCase
@@ -15,8 +16,7 @@ import com.kerymov.ui_rooms.models.RoomDetailsUi
 import com.kerymov.ui_rooms.models.RoomUi
 import com.kerymov.ui_rooms.models.SettingsUi
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,6 +54,7 @@ class RoomsViewModel @Inject constructor(
     private val createRoomUseCase: CreateRoomUseCase,
     private val loginRoomUseCase: LoginRoomUseCase,
     private val deleteRoomUseCase: DeleteRoomUseCase,
+    @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(RoomsUiState())
@@ -64,7 +65,7 @@ class RoomsViewModel @Inject constructor(
     }
 
     fun getRooms(isRefreshing: Boolean = false) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             _uiState.update { state ->
                 state.copy(
                     loadingState = if (isRefreshing) LoadingState.REFRESHING else LoadingState.LOADING
@@ -129,18 +130,19 @@ class RoomsViewModel @Inject constructor(
         password: String? = null,
         settings: SettingsUi
     ) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             _uiState.update { state ->
                 state.copy(loadingState = LoadingState.LOADING)
             }
 
-            val roomDetailsResult =
-                async { createRoomUseCase.invoke(name, password, settings.mapToDomainModel()) }
+            val result = createRoomUseCase.invoke(name, password, settings.mapToDomainModel())
 
-            _uiState.value = when (val result = roomDetailsResult.await()) {
-                    is BaseResult.Success -> _uiState.value.copy(
+            _uiState.update { state ->
+                when (result) {
+                    is BaseResult.Success -> state.copy(
                         currentRoomDetails = result.data.mapToUiModel(),
-                        error = null
+                        error = null,
+                        loadingState = LoadingState.NONE
                     )
 
                     is BaseResult.Error -> {
@@ -165,113 +167,105 @@ class RoomsViewModel @Inject constructor(
                             }
                         }
 
-                        _uiState.value.copy(
+                        state.copy(
                             error = error,
-                            currentRoomDetails = null
+                            currentRoomDetails = null,
+                            loadingState = LoadingState.NONE
                         )
                     }
-
-                    else -> _uiState.value
                 }
-
-            _uiState.update { state ->
-                state.copy(loadingState = LoadingState.NONE)
             }
         }
     }
 
     fun loginRoom(name: String, password: String?) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             _uiState.update { state ->
                 state.copy(
                     loadingState = LoadingState.LOADING,
                 )
             }
 
-            val roomDetailsResult = async { loginRoomUseCase.invoke(name, password) }
-
-            _uiState.value = when (val result = roomDetailsResult.await()) {
-                is BaseResult.Success -> _uiState.value.copy(
-                    currentRoomDetails = result.data.mapToUiModel(),
-                    error = null
-                )
-
-                is BaseResult.Error -> {
-                    val error = when (val exception = result.exception) {
-                        is CommonException.ConnectionException -> {
-                            Error(code = null, message = "No internet connection")
-                        }
-                        is CommonException.BackendException -> {
-                            Error(code = null, message = exception.message ?: "Backend error")
-                        }
-                        RoomsException.RoomPasswordIsWrongException -> {
-                            Error(code = null, message = "Room password is wrong")
-                        }
-                        else -> {
-                            Error(code = null, message = "Unknown error has occurred")
-                        }
-                    }
-
-                    _uiState.value.copy(
-                        error = error,
-                        currentRoomDetails = null
-                    )
-                }
-
-                else -> _uiState.value
-            }
+            val result = loginRoomUseCase.invoke(name, password)
 
             _uiState.update { state ->
-                state.copy(loadingState = LoadingState.NONE)
+                when (result) {
+                    is BaseResult.Success -> state.copy(
+                        currentRoomDetails = result.data.mapToUiModel(),
+                        error = null,
+                        loadingState = LoadingState.NONE
+                    )
+
+                    is BaseResult.Error -> {
+                        val error = when (val exception = result.exception) {
+                            is CommonException.ConnectionException -> {
+                                Error(code = null, message = "No internet connection")
+                            }
+                            is CommonException.BackendException -> {
+                                Error(code = null, message = exception.message ?: "Backend error")
+                            }
+                            RoomsException.RoomPasswordIsWrongException -> {
+                                Error(code = null, message = "Room password is wrong")
+                            }
+                            else -> {
+                                Error(code = null, message = "Unknown error has occurred")
+                            }
+                        }
+
+                        state.copy(
+                            error = error,
+                            currentRoomDetails = null,
+                            loadingState = LoadingState.NONE
+                        )
+                    }
+                }
             }
         }
     }
 
     fun deleteRoom(id: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             _uiState.update { state ->
                 state.copy(
                     loadingState = LoadingState.LOADING
                 )
             }
 
-            val deletionResult = async { deleteRoomUseCase.invoke(id) }
-
-            _uiState.value = when (val result = deletionResult.await()) {
-                is BaseResult.Success -> _uiState.value.copy(
-                    roomsStatus = when(val status = _uiState.value.roomsStatus) {
-                        is RoomsStatus.Success -> RoomsStatus.Success(
-                            rooms = status.rooms.filter { room -> room.id != id }
-                        )
-                        else -> status
-                    },
-                    error = null
-                )
-
-                is BaseResult.Error -> {
-                    val error = when (val exception = result.exception) {
-                        is CommonException.ConnectionException -> {
-                            Error(code = null, message = "No internet connection")
-                        }
-                        is CommonException.BackendException -> {
-                            Error(code = null, message = exception.message ?: "Backend error")
-                        }
-                        else -> {
-                            Error(code = null, message = "Unknown error has occurred")
-                        }
-                    }
-
-                    _uiState.value.copy(
-                        error = error,
-                        currentRoomDetails = null
-                    )
-                }
-
-                else -> _uiState.value
-            }
+            val result = deleteRoomUseCase.invoke(id)
 
             _uiState.update { state ->
-                state.copy(loadingState = LoadingState.NONE)
+                when (result) {
+                    is BaseResult.Success -> state.copy(
+                        roomsStatus = when (val status = state.roomsStatus) {
+                            is RoomsStatus.Success -> RoomsStatus.Success(
+                                rooms = status.rooms.filter { room -> room.id != id }
+                            )
+                            else -> status
+                        },
+                        error = null,
+                        loadingState = LoadingState.NONE
+                    )
+
+                    is BaseResult.Error -> {
+                        val error = when (val exception = result.exception) {
+                            is CommonException.ConnectionException -> {
+                                Error(code = null, message = "No internet connection")
+                            }
+                            is CommonException.BackendException -> {
+                                Error(code = null, message = exception.message ?: "Backend error")
+                            }
+                            else -> {
+                                Error(code = null, message = "Unknown error has occurred")
+                            }
+                        }
+
+                        state.copy(
+                            error = error,
+                            currentRoomDetails = null,
+                            loadingState = LoadingState.NONE
+                        )
+                    }
+                }
             }
         }
     }

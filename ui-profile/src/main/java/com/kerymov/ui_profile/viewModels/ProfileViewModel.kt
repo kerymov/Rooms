@@ -2,12 +2,13 @@ package com.kerymov.ui_profile.viewModels
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.kerymov.domain_core.utils.coroutines.IoDispatcher
 import com.kerymov.domain_profile.useCases.GetUserUseCase
 import com.kerymov.domain_profile.useCases.SignOutUseCase
 import com.kerymov.ui_core.models.UserUi
 import com.kerymov.ui_core.models.mappers.UserMapper
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,7 +22,8 @@ data class ProfileUiState(val user: UserUi? = null)
 class ProfileViewModel @Inject constructor(
     private val getUserUseCase: GetUserUseCase,
     private val signOutUseCase: SignOutUseCase,
-    private val userMapper: UserMapper
+    private val userMapper: UserMapper,
+    @IoDispatcher private val ioDispatcher: CoroutineDispatcher
 ) : ViewModel() {
     private val _uiState: MutableStateFlow<ProfileUiState> = MutableStateFlow(ProfileUiState())
     val uiState: StateFlow<ProfileUiState> = _uiState.asStateFlow()
@@ -31,7 +33,7 @@ class ProfileViewModel @Inject constructor(
     }
 
     private fun getUser() {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             getUserUseCase.invoke()
                 .collect { user ->
                         user?.let {
@@ -42,7 +44,7 @@ class ProfileViewModel @Inject constructor(
     }
 
     fun signOut() {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             signOutUseCase.invoke()
         }
     }
