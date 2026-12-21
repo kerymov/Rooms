@@ -1,5 +1,6 @@
 package com.kerymov.data_profile.di
 
+import com.google.firebase.auth.FirebaseAuth
 import com.kerymov.data_profile.dataSources.LocalUserDataSource
 import com.kerymov.data_profile.dataSources.RemoteUserDataSource
 import com.kerymov.data_profile.repository.UserRepositoryImpl
@@ -32,9 +33,13 @@ object ProfileModule {
     @Provides
     @Singleton
     fun provideLocalUserDataSource(
-        preferences: Preferences
+        preferences: Preferences,
+        firebaseAuth: FirebaseAuth
     ): LocalUserDataSource {
-        return LocalUserDataSource(preferences = preferences)
+        return LocalUserDataSource(
+            preferences = preferences,
+            firebaseAuth = firebaseAuth
+        )
     }
 
     @Provides

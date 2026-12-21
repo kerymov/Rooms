@@ -48,8 +48,4 @@ object OnboardingModule {
     ): RemoteAccountDataSource {
         return RemoteAccountDataSource(firebaseAuth = firebaseAuth)
     }
-
-    @Provides
-    @Singleton
-    fun provideFirebaseAuth(): FirebaseAuth = FirebaseAuth.getInstance()
 }

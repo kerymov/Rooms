@@ -1,8 +1,9 @@
 package com.kerymov.ui_room.utils
 
+import com.kerymov.domain_core.utils.coroutines.DefaultDispatcher
 import dagger.hilt.android.scopes.ViewModelScoped
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,9 +20,11 @@ enum class TimerRunnerState {
 }
 
 @ViewModelScoped
-class TimerRunner @Inject constructor() {
+class TimerRunner @Inject constructor(
+    @DefaultDispatcher private val defaultDispatcher: CoroutineDispatcher
+) {
 
-    private var coroutineScope = CoroutineScope(Dispatchers.Default)
+    private var coroutineScope = CoroutineScope(defaultDispatcher)
 
     private val _timerStateFlow = MutableStateFlow(TimerRunnerState.IDLE)
     val timerStateFlow: StateFlow<TimerRunnerState> = _timerStateFlow.asStateFlow()
@@ -55,7 +58,7 @@ class TimerRunner @Inject constructor() {
 
     fun reset() {
         coroutineScope.cancel()
-        coroutineScope = CoroutineScope(Dispatchers.Default)
+        coroutineScope = CoroutineScope(defaultDispatcher)
         _timeInMillsFlow.update { 0L }
         lastTimestamp = 0L
         _timerStateFlow.update { TimerRunnerState.IDLE }
