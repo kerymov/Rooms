@@ -2,6 +2,7 @@ package com.kerymov.data_core.preferences
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.dataStore
 import com.kerymov.data_core.models.PreferencesDto
 import com.kerymov.data_core.utils.Crypto
@@ -15,7 +16,8 @@ private const val PREFERENCES_NAME = "user-preferences"
 
 private val Context.dataStore: DataStore<PreferencesDto> by dataStore(
     fileName = PREFERENCES_NAME,
-    serializer = PreferencesSerializer(PreferencesDto(), Crypto)
+    serializer = PreferencesSerializer(PreferencesDto(), Crypto),
+    corruptionHandler = ReplaceFileCorruptionHandler { PreferencesDto() }
 )
 
 class PreferencesImpl(

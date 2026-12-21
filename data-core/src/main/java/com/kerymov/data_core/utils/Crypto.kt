@@ -17,12 +17,13 @@ object Crypto {
     private const val PADDING = KeyProperties.ENCRYPTION_PADDING_PKCS7
     private const val TRANSFORMATION = "$ALGORITHM/$BLOCK_MODE/$PADDING"
 
-    private val cipher = Cipher.getInstance(TRANSFORMATION)
     private val keyStore = KeyStore
         .getInstance("AndroidKeyStore")
         .apply {
             load(null)
         }
+
+    private fun getCipher(): Cipher = Cipher.getInstance(TRANSFORMATION)
 
     private fun getKey(): SecretKey {
         val existingKey = keyStore
@@ -51,6 +52,7 @@ object Crypto {
     }
 
     fun encrypt(byteArray: ByteArray): ByteArray {
+        val cipher = getCipher()
         cipher.init(Cipher.ENCRYPT_MODE, getKey())
         val iv = cipher.iv
         val encrypted = cipher.doFinal(byteArray)
@@ -59,6 +61,8 @@ object Crypto {
     }
 
     fun decrypt(byteArray: ByteArray): ByteArray {
+        val cipher = getCipher()
+        require(byteArray.size > cipher.blockSize) { "Encrypted payload is too short" }
         val iv = byteArray.copyOfRange(0, cipher.blockSize)
         val data = byteArray.copyOfRange(cipher.blockSize, byteArray.size)
         cipher.init(Cipher.DECRYPT_MODE, getKey(), IvParameterSpec(iv))
