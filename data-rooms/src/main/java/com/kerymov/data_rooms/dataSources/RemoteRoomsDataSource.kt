@@ -1,33 +1,105 @@
 package com.kerymov.data_rooms.dataSources
 
-import com.kerymov.data_rooms.models.requests.CreateRoomRequest
-import com.kerymov.data_rooms.models.responses.CreateRoomResponse
-import com.kerymov.data_rooms.models.requests.LoginRoomRequest
-import com.kerymov.data_rooms.models.responses.LoginRoomResponse
-import com.kerymov.data_rooms.models.RoomDto
-import com.kerymov.data_rooms.service.RoomsApi
-import com.kerymov.network_core.utils.NetworkResult
-import com.kerymov.network_core.utils.handleApi
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Query
+import com.kerymov.data_rooms.models.RoomFirestoreDto
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.tasks.await
+import javax.inject.Inject
 
-class RemoteRoomsDataSource(
-    private val api: RoomsApi
+class RoomAlreadyExistsFirestoreException : Exception("Room with provided name already exists")
+class RoomNotFoundFirestoreException : Exception("Room not found")
+class UnauthorizedFirestoreException : Exception("User is not authorized to perform this action")
+
+class RemoteRoomsDataSource @Inject constructor(
+    private val firestore: FirebaseFirestore
 ) {
 
-    val allRooms: Flow<NetworkResult<List<RoomDto>>> = flow {
-        emit(handleApi { api.getRooms() })
+    private val roomsCollection
+        get() = firestore.collection(ROOMS_COLLECTION)
+
+    private val roomNamesCollection
+        get() = firestore.collection(ROOM_NAMES_COLLECTION)
+
+    fun observeRooms(): Flow<List<RoomFirestoreDto>> = callbackFlow {
+        val registration = roomsCollection
+            .orderBy(FIELD_CREATED_AT, Query.Direction.DESCENDING)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+
+                val rooms = snapshot?.documents?.mapNotNull { doc ->
+                    doc.toObject(RoomFirestoreDto::class.java)?.copy(id = doc.id)
+                }.orEmpty()
+
+                trySend(rooms)
+            }
+
+        awaitClose { registration.remove() }
     }
 
-    suspend fun createRoom(createRoomRequest: CreateRoomRequest): NetworkResult<CreateRoomResponse> {
-        return handleApi { api.createRoom(createRoomRequest) }
+    suspend fun createRoom(room: RoomFirestoreDto): RoomFirestoreDto {
+        return firestore.runTransaction { transaction ->
+            val nameRef = roomNamesCollection.document(room.normalizedNameHash)
+            val existingName = transaction.get(nameRef)
+            if (existingName.exists()) {
+                throw RoomAlreadyExistsFirestoreException()
+            }
+
+            val roomRef = roomsCollection.document()
+            val nameReservation = mapOf(
+                FIELD_ROOM_ID to roomRef.id,
+                FIELD_ADMINISTRATOR_UID to room.administratorUid,
+                FIELD_CREATED_AT to FieldValue.serverTimestamp()
+            )
+
+            transaction.set(nameRef, nameReservation)
+            transaction.set(roomRef, room)
+
+            room.copy(id = roomRef.id)
+        }.await()
     }
 
-    suspend fun loginRoom(loginRoomRequest: LoginRoomRequest): NetworkResult<LoginRoomResponse> {
-        return handleApi { api.loginRoom(loginRoomRequest) }
+    suspend fun getRoomById(roomId: String): RoomFirestoreDto? {
+        val snapshot = roomsCollection.document(roomId).get().await()
+        if (!snapshot.exists()) return null
+        return snapshot.toObject(RoomFirestoreDto::class.java)?.copy(id = snapshot.id)
     }
 
-    suspend fun deleteRoom(id: String): NetworkResult<Boolean> {
-        return handleApi { api.deleteRoom(id) }
+    suspend fun deleteRoom(roomId: String, currentUserUid: String): Boolean {
+        return firestore.runTransaction { transaction ->
+            val roomRef = roomsCollection.document(roomId)
+            val snapshot = transaction.get(roomRef)
+            if (!snapshot.exists()) {
+                throw RoomNotFoundFirestoreException()
+            }
+
+            val room = snapshot.toObject(RoomFirestoreDto::class.java)
+                ?: throw RoomNotFoundFirestoreException()
+
+            if (room.administratorUid != currentUserUid) {
+                throw UnauthorizedFirestoreException()
+            }
+
+            transaction.delete(roomRef)
+            if (room.normalizedNameHash.isNotBlank()) {
+                transaction.delete(roomNamesCollection.document(room.normalizedNameHash))
+            }
+
+            true
+        }.await()
+    }
+
+    private companion object {
+        const val ROOMS_COLLECTION = "rooms"
+        const val ROOM_NAMES_COLLECTION = "roomNames"
+        const val FIELD_CREATED_AT = "createdAt"
+        const val FIELD_ROOM_ID = "roomId"
+        const val FIELD_ADMINISTRATOR_UID = "administratorUid"
     }
 }

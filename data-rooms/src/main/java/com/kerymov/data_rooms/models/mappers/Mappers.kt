@@ -1,70 +1,58 @@
 package com.kerymov.data_rooms.models.mappers
 
-import com.kerymov.data_common_speedcubing.mappers.mapToDomainModel
-import com.kerymov.data_common_speedcubing.mappers.mapToDto
-import com.kerymov.data_common_speedcubing.mappers.mapToEventDomainModel
-import com.kerymov.data_rooms.models.CreateRoomDetailsDto
-import com.kerymov.data_rooms.models.LoginRoomDetailsDto
-import com.kerymov.data_rooms.models.RoomDto
-import com.kerymov.data_rooms.models.RoomSettingsDto
+import com.kerymov.data_rooms.models.RoomFirestoreDto
+import com.kerymov.data_rooms.models.RoomSettingsFirestoreDto
+import com.kerymov.domain_common_speedcubing.models.Event
 import com.kerymov.domain_rooms.models.Room
 import com.kerymov.domain_rooms.models.RoomDetails
 import com.kerymov.domain_rooms.models.RoomSettings
 
-fun RoomDto.mapToDomainModel(): Room {
+fun RoomFirestoreDto.toDomainRoom(): Room {
     return Room(
         id = this.id,
-        name = this.roomName,
-        event = this.puzzle,
+        name = this.name,
+        event = parseEvent(this.settings.event),
+        administratorUid = this.administratorUid,
         administratorName = this.administratorName,
-        isOpen = this.isOpen,
         connectedUsersCount = this.connectedUsersCount,
-        maxUsersCount = this.maxUsersCount
+        maxUsersCount = this.settings.usersLimit,
+        isOpen = this.isOpen,
+        createdAt = this.createdAt?.toDate()?.time
     )
 }
 
-fun CreateRoomDetailsDto.mapToDomainModel(): RoomDetails {
+fun RoomFirestoreDto.toDomainRoomDetails(): RoomDetails {
     return RoomDetails(
         id = this.id,
         name = this.name,
-        administratorName = this.administratorName,
-        cachedScrambles = this.cachedScrambles,
+        administratorUid = this.administratorUid,
+        administratorName = this.administratorName.orEmpty(),
+        cachedScrambles = emptyList(),
         connectedUserNames = this.connectedUserNames,
-        wasOnceConnectedUserNames = this.wasOnceConnectedUserNames,
-        password = this.password,
-        solves = this.solves.map { it.mapToDomainModel() },
-        settings = this.settings.mapToDomainModel()
+        wasOnceConnectedUserNames = emptyList(),
+        solves = emptyList(),
+        settings = this.settings.toDomainModel()
     )
 }
 
-fun LoginRoomDetailsDto.mapToDomainModel(): RoomDetails {
-    return RoomDetails(
-        id = this.id,
-        name = this.name,
-        administratorName = this.administratorName,
-        cachedScrambles = listOf(),
-        connectedUserNames = this.connectedUserNames.filterNotNull(),
-        wasOnceConnectedUserNames = this.wasOnceConnectedUserNames.filterNotNull(),
-        password = null,
-        solves = this.solves.map { it.mapToDomainModel() },
-        settings = this.settings.mapToDomainModel()
-    )
-}
-
-fun RoomSettings.mapToDto(): RoomSettingsDto {
-    return RoomSettingsDto(
-        puzzle = this.event.mapToDto(),
+fun RoomSettings.toFirestoreDto(): RoomSettingsFirestoreDto {
+    return RoomSettingsFirestoreDto(
+        event = this.event.name,
         isOpen = this.isOpen,
         enableSolveTimeLimit = this.enableSolveTimeLimit,
         usersLimit = this.usersLimit
     )
 }
 
-fun RoomSettingsDto.mapToDomainModel(): RoomSettings {
+fun RoomSettingsFirestoreDto.toDomainModel(): RoomSettings {
     return RoomSettings(
-        event = this.puzzle.mapToEventDomainModel(),
+        event = parseEvent(this.event),
         isOpen = this.isOpen,
         enableSolveTimeLimit = this.enableSolveTimeLimit,
         usersLimit = this.usersLimit
     )
+}
+
+private fun parseEvent(rawEvent: String): Event {
+    return Event.entries.find { it.name == rawEvent } ?: Event.THREE_BY_THREE
 }
