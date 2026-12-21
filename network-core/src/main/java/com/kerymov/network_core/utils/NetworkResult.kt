@@ -1,7 +1,9 @@
 package com.kerymov.network_core.utils
 
+import kotlinx.coroutines.CancellationException
 import retrofit2.HttpException
 import retrofit2.Response
+import java.io.IOException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -59,5 +61,11 @@ suspend fun <T:Any> handleApi(
 } catch (e: CertPathValidatorException) {
     NetworkResult.Exception.SSL(e)
 } catch (e: HttpException) {
+    NetworkResult.Exception.Unknown(e)
+} catch (e: IOException) {
+    NetworkResult.Exception.NoInternet(e)
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
     NetworkResult.Exception.Unknown(e)
 }
