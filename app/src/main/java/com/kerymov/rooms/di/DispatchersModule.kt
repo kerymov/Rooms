@@ -4,12 +4,15 @@ import com.kerymov.domain_core.utils.coroutines.DefaultDispatcher
 import com.kerymov.domain_core.utils.coroutines.IoDispatcher
 import com.kerymov.domain_core.utils.coroutines.MainDispatcher
 import com.kerymov.domain_core.utils.coroutines.MainImmediateDispatcher
+import com.kerymov.domain_core.utils.coroutines.UnconfinedDispatcher
+import com.kerymov.rooms.BuildConfig
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import javax.inject.Named
 import javax.inject.Singleton
 
 @Module
@@ -38,6 +41,11 @@ object DispatchersModule {
 
     @Provides
     @Singleton
-    @MainDispatcher
+    @UnconfinedDispatcher
     fun provideUnconfinedDispatcher() : CoroutineDispatcher = Dispatchers.Unconfined
+
+    @Provides
+    @Singleton
+    @Named("isDebug")
+    fun provideIsDebug(): Boolean = BuildConfig.DEBUG
 }
