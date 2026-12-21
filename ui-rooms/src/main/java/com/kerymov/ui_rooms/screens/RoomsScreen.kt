@@ -90,6 +90,7 @@ fun RoomsScreen(
 ) {
     val createRoomSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
+    var roomIdToLogin by rememberSaveable { mutableStateOf("") }
     var roomNameToLogin by rememberSaveable { mutableStateOf("") }
     var roomPasswordToLogin by rememberSaveable { mutableStateOf("") }
     var isLoginError by rememberSaveable { mutableStateOf(false) }
@@ -106,7 +107,10 @@ fun RoomsScreen(
 
     LaunchedEffect(key1 = roomsUiState.currentRoomDetails) {
         val roomDetailsJson = roomsViewModel.encodeRoomDetailsToString()
-        roomDetailsJson?.let(onRoomLogin)
+        if (roomDetailsJson != null) {
+            roomsViewModel.clearCurrentRoomDetails()
+            onRoomLogin(roomDetailsJson)
+        }
     }
 
     Scaffold(
@@ -151,12 +155,14 @@ fun RoomsScreen(
             when (val roomsStatus = roomsUiState.roomsStatus) {
                 is RoomsStatus.Success -> {
                     Content(
-                        rooms = roomsStatus.rooms.reversed(),
-                        onItemClick = { name, isOpen ->
+                        rooms = roomsStatus.rooms,
+                        onItemClick = { id, name, isOpen ->
                             if (isOpen) {
-                                roomsViewModel.loginRoom(name, null)
+                                roomsViewModel.loginRoom(roomId = id, password = null)
                             } else {
+                                roomIdToLogin = id
                                 roomNameToLogin = name
+                                roomPasswordToLogin = ""
                                 shouldShowLoginDialog = true
                             }
                         },
@@ -207,14 +213,17 @@ fun RoomsScreen(
                 password = roomPasswordToLogin,
                 onPasswordChange = { roomPasswordToLogin = it },
                 onCancelClick = {
+                    roomIdToLogin = ""
                     roomNameToLogin = ""
                     roomPasswordToLogin = ""
                     isLoginError = false
                     shouldShowLoginDialog = false
                 },
                 onLoginClick = {
+                    val password = roomPasswordToLogin
+                    roomPasswordToLogin = ""
                     shouldShowLoginDialog = false
-                    roomsViewModel.loginRoom(name = roomNameToLogin, password = roomPasswordToLogin)
+                    roomsViewModel.loginRoom(roomId = roomIdToLogin, password = password)
                 }
             )
         }
@@ -222,7 +231,8 @@ fun RoomsScreen(
         if (isDeleteRoomSheetOpen) {
             val localUser = LocalUser.current
             val roomToDelete = (roomsUiState.roomsStatus as? RoomsStatus.Success)?.rooms?.find { it.id == roomIdToDelete }
-            val isAdministrator = roomToDelete?.administratorName == localUser?.username
+            val isAdministrator = !localUser?.uid.isNullOrBlank() &&
+                roomToDelete?.administratorUid == localUser?.uid
 
             DeleteRoomModalBottomSheet(
                 sheetState = deleteRoomSheetState,
@@ -246,7 +256,7 @@ fun RoomsScreen(
 @Composable
 private fun Content(
     rooms: List<RoomUi>,
-    onItemClick: (name: String, isOpen: Boolean) -> Unit,
+    onItemClick: (id: String, name: String, isOpen: Boolean) -> Unit,
     onLongItemClick: (id: String) -> Unit,
     onCreateNewRoomClick: () -> Unit,
     topAppBarScrollBehavior: TopAppBarScrollBehavior = TopAppBarDefaults.enterAlwaysScrollBehavior(),
@@ -271,7 +281,7 @@ private fun Content(
 @Composable
 private fun RoomsGrid(
     rooms: List<RoomUi>,
-    onItemClick: (name: String, isOpen: Boolean) -> Unit,
+    onItemClick: (id: String, name: String, isOpen: Boolean) -> Unit,
     onLongItemClick: (id: String) -> Unit,
     modifier: Modifier = Modifier
 ) = LazyVerticalGrid(
@@ -282,9 +292,10 @@ private fun RoomsGrid(
     items(rooms, key = { it.id }) { item ->
         val event = EventUi.entries.find { event -> event.id == item.event.id }
             ?: EventUi.THREE_BY_THREE
+        val localUid = LocalUser.current?.uid
         val accessStatus = when {
             item.isOpen -> RoomAccessStatus.OPEN
-            item.administratorName == LocalUser.current?.username -> RoomAccessStatus.UNLOCKED
+            !localUid.isNullOrBlank() && item.administratorUid == localUid -> RoomAccessStatus.UNLOCKED
             else -> RoomAccessStatus.LOCKED
         }
 
@@ -293,7 +304,7 @@ private fun RoomsGrid(
             event = event,
             accessStatus = accessStatus,
             onClick = {
-                onItemClick(item.name, accessStatus != RoomAccessStatus.LOCKED)
+                onItemClick(item.id, item.name, accessStatus != RoomAccessStatus.LOCKED)
             },
             onLongClick = { onLongItemClick(item.id) },
             modifier = Modifier.padding(4.dp)

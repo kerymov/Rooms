@@ -17,6 +17,7 @@ import com.kerymov.ui_rooms.models.RoomUi
 import com.kerymov.ui_rooms.models.SettingsUi
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,12 +61,15 @@ class RoomsViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(RoomsUiState())
     val uiState: StateFlow<RoomsUiState> = _uiState.asStateFlow()
 
+    private var observeRoomsJob: Job? = null
+
     init {
         getRooms()
     }
 
     fun getRooms(isRefreshing: Boolean = false) {
-        viewModelScope.launch(ioDispatcher) {
+        observeRoomsJob?.cancel()
+        observeRoomsJob = viewModelScope.launch(ioDispatcher) {
             _uiState.update { state ->
                 state.copy(
                     loadingState = if (isRefreshing) LoadingState.REFRESHING else LoadingState.LOADING
@@ -93,7 +97,8 @@ class RoomsViewModel @Inject constructor(
                                 roomsStatus = RoomsStatus.Success(
                                     rooms = result.data.map { it.mapToUiModel() }
                                 ),
-                                error = null
+                                error = null,
+                                loadingState = LoadingState.NONE
                             )
 
                             is BaseResult.Error -> {
@@ -104,24 +109,22 @@ class RoomsViewModel @Inject constructor(
                                     is CommonException.BackendException -> {
                                         Error(code = null, message = exception.message ?: "Backend error")
                                     }
+                                    is RoomsException.UnauthorizedRoomActionException -> {
+                                        Error(code = null, message = "You don't have permission to access rooms")
+                                    }
                                     else -> {
                                         Error(code = null, message = "Unknown error has occurred")
                                     }
                                 }
 
                                 state.copy(
-                                    roomsStatus = RoomsStatus.Failure(error = error)
+                                    roomsStatus = RoomsStatus.Failure(error = error),
+                                    loadingState = LoadingState.NONE
                                 )
                             }
-
-                            else -> { state }
                         }
                     }
                 }
-
-            _uiState.update { state ->
-                state.copy(loadingState = LoadingState.NONE)
-            }
         }
     }
 
@@ -162,6 +165,9 @@ class RoomsViewModel @Inject constructor(
                             is RoomsException.InvalidRoomPasswordException -> {
                                 Error(code = null, message = "Invalid room password")
                             }
+                            is RoomsException.UnauthorizedRoomActionException -> {
+                                Error(code = null, message = "You must be signed in to create a room")
+                            }
                             else -> {
                                 Error(code = null, message = "Unknown error has occurred")
                             }
@@ -178,7 +184,7 @@ class RoomsViewModel @Inject constructor(
         }
     }
 
-    fun loginRoom(name: String, password: String?) {
+    fun loginRoom(roomId: String, password: String?) {
         viewModelScope.launch(ioDispatcher) {
             _uiState.update { state ->
                 state.copy(
@@ -186,7 +192,7 @@ class RoomsViewModel @Inject constructor(
                 )
             }
 
-            val result = loginRoomUseCase.invoke(name, password)
+            val result = loginRoomUseCase.invoke(roomId, password)
 
             _uiState.update { state ->
                 when (result) {
@@ -206,6 +212,9 @@ class RoomsViewModel @Inject constructor(
                             }
                             RoomsException.RoomPasswordIsWrongException -> {
                                 Error(code = null, message = "Room password is wrong")
+                            }
+                            RoomsException.RoomNotFoundException -> {
+                                Error(code = null, message = "Room no longer exists")
                             }
                             else -> {
                                 Error(code = null, message = "Unknown error has occurred")
@@ -254,6 +263,12 @@ class RoomsViewModel @Inject constructor(
                             is CommonException.BackendException -> {
                                 Error(code = null, message = exception.message ?: "Backend error")
                             }
+                            RoomsException.RoomNotFoundException -> {
+                                Error(code = null, message = "Room no longer exists")
+                            }
+                            RoomsException.UnauthorizedRoomActionException -> {
+                                Error(code = null, message = "Only the room administrator can delete this room")
+                            }
                             else -> {
                                 Error(code = null, message = "Unknown error has occurred")
                             }
@@ -272,6 +287,10 @@ class RoomsViewModel @Inject constructor(
 
     fun toggleCreateRoomBottomSheet(isOpen: Boolean) {
         _uiState.update { state -> state.copy(isCreateRoomBottomSheetOpen = isOpen) }
+    }
+
+    fun clearCurrentRoomDetails() {
+        _uiState.update { state -> state.copy(currentRoomDetails = null) }
     }
 
     fun encodeRoomDetailsToString(): String? {
