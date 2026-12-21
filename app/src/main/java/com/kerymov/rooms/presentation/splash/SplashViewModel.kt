@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.kerymov.domain_core.user.UserProvider
 import com.kerymov.ui_core.models.UserUi
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -29,11 +30,20 @@ class SplashViewModel @Inject constructor(
 
     private fun getUser() {
         viewModelScope.launch {
-            userProvider.username.collect { username ->
+            combine(userProvider.userUid, userProvider.username) { uid, username ->
+                uid to username
+            }.collect { (uid, username) ->
                 uiState.value =
-                    username?.let {
-                        SplashUiState.Authorized(UserUi(it))
-                    } ?: SplashUiState.Unauthorized
+                    if (!uid.isNullOrBlank() && !username.isNullOrBlank()) {
+                        SplashUiState.Authorized(
+                            UserUi(
+                                uid = uid,
+                                username = username
+                            )
+                        )
+                    } else {
+                        SplashUiState.Unauthorized
+                    }
             }
         }
     }

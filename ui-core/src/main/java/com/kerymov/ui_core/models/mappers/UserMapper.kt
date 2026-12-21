@@ -11,6 +11,6 @@ class UserMapper @Inject constructor() {
     }
 
     val mapFromDomain: (User) -> UserUi = {
-        UserUi(it.username!!)
+        UserUi(username = it.username!!)
     }
 }

@@ -14,7 +14,8 @@ fun Room.mapToUiModel(): RoomUi {
     return RoomUi(
         id = this.id,
         name = this.name,
-        event = EventUi.entries.find { it.id == this.event } ?: EventUi.THREE_BY_THREE,
+        event = this.event.mapToUiModel(),
+        administratorUid = this.administratorUid,
         administratorName = this.administratorName,
         connectedUsersCount = this.connectedUsersCount,
         maxUsersCount = this.maxUsersCount,
@@ -26,7 +27,7 @@ fun RoomDetails.mapToUiModel(): RoomDetailsUi {
     return RoomDetailsUi(
         id = this.id,
         name = this.name,
-        password = this.password,
+        administratorUid = this.administratorUid,
         administratorName = this.administratorName,
         cachedScrambles = this.cachedScrambles,
         connectedUserNames = this.connectedUserNames,

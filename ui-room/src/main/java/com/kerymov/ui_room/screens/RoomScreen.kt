@@ -929,7 +929,7 @@ private fun PreviewRoomScreenContent() {
                     roomDetails = RoomDetailsUi(
                         id = "Test",
                         name = "Test",
-                        password = "",
+                        administratorUid = "admin-uid",
                         administratorName = "admin",
                         cachedScrambles = emptyList(),
                         connectedUserNames = listOf("admin"),

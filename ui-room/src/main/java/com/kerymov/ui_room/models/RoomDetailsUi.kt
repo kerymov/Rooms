@@ -7,7 +7,7 @@ import kotlinx.serialization.Serializable
 data class RoomDetailsUi(
     val id: String,
     val name: String,
-    val password: String?,
+    val administratorUid: String,
     val administratorName: String,
     val cachedScrambles: List<String>,
     val connectedUserNames: List<String>,

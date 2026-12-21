@@ -17,7 +17,7 @@ interface RoomsRepository {
     ): BaseResult<RoomDetails>
 
     suspend fun loginRoom(
-        name: String,
+        roomId: String,
         password: String?
     ): BaseResult<RoomDetails>
 

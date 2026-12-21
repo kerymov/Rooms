@@ -16,4 +16,6 @@ kotlin {
 
 dependencies {
     implementation(project(":domain-common-speedcubing"))
+    implementation(libs.kotlinx.coroutines.core)
+    implementation(libs.javax.inject)
 }

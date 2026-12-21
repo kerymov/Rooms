@@ -7,4 +7,6 @@ sealed class RoomsException : AppException {
     data object InvalidRoomNameException : RoomsException()
     data object InvalidRoomPasswordException : RoomsException()
     data object RoomWithSameNameAlreadyExistsException : RoomsException()
+    data object RoomNotFoundException : RoomsException()
+    data object UnauthorizedRoomActionException : RoomsException()
 }
