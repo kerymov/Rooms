@@ -15,7 +15,9 @@ class AuthInterceptor @Inject constructor(
         val request = chain.request().newBuilder()
         val token = runBlocking { tokenProvider.authToken.firstOrNull() }
 
-        request.addHeader("Authorization", "Bearer $token")
+        if (!token.isNullOrBlank()) {
+            request.addHeader("Authorization", "Bearer $token")
+        }
         return chain.proceed(request.build())
     }
 }

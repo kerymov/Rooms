@@ -1,6 +1,7 @@
 package com.kerymov.data_core.di
 
 import android.content.Context
+import com.google.firebase.auth.FirebaseAuth
 import com.kerymov.data_core.mappers.NetworkResultMapper
 import com.kerymov.data_core.mappers.UserMapper
 import com.kerymov.data_core.preferences.PreferencesImpl
@@ -22,8 +23,15 @@ object DataModule {
 
     @Provides
     @Singleton
-    fun provideAuthTokenProvider(preferences: Preferences): AuthTokenProvider {
-        return AuthTokenProviderImpl(preferences)
+    fun provideFirebaseAuth(): FirebaseAuth = FirebaseAuth.getInstance()
+
+    @Provides
+    @Singleton
+    fun provideAuthTokenProvider(
+        preferences: Preferences,
+        firebaseAuth: FirebaseAuth
+    ): AuthTokenProvider {
+        return AuthTokenProviderImpl(preferences, firebaseAuth)
     }
 
     @Provides
