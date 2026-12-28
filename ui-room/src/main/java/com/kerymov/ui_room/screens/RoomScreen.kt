@@ -40,8 +40,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ExitToApp
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.ManageAccounts
 import androidx.compose.material.icons.rounded.Timeline
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -53,6 +53,7 @@ import androidx.compose.material3.contentColorFor
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
@@ -75,6 +76,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.text.AnnotatedString
@@ -89,11 +91,13 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.constraintlayout.compose.ConstraintLayout
 import androidx.constraintlayout.compose.Dimension
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.kerymov.domain_room.models.RoomDisconnectReason
 import com.kerymov.ui_common_speedcubing.models.EventUi
 import com.kerymov.ui_common_speedcubing.models.PenaltyUi
 import com.kerymov.ui_common_speedcubing.models.ResultUi
@@ -102,6 +106,7 @@ import com.kerymov.ui_common_speedcubing.models.SolveUi
 import com.kerymov.ui_core.components.CustomAlertDialog
 import com.kerymov.ui_core.components.CustomAlertDialogDefaults
 import com.kerymov.ui_core.components.Divider
+import com.kerymov.ui_core.components.ErrorCard
 import com.kerymov.ui_core.components.TopAppBarInteractionItem
 import com.kerymov.ui_core.components.TopAppBarItem
 import com.kerymov.ui_core.components.TopBar
@@ -112,10 +117,11 @@ import com.kerymov.ui_core.utils.IconSource
 import com.kerymov.ui_core.utils.LocalUser
 import com.kerymov.ui_core.utils.fadingEdge
 import com.kerymov.ui_room.components.InfoCard
-import com.kerymov.ui_room.components.ScrambleImageCanvas
+import com.kerymov.ui_room.components.ScrambleImage
 import com.kerymov.ui_room.components.SolveManagementButtons
 import com.kerymov.ui_room.components.StatisticItem
 import com.kerymov.ui_room.models.RoomDetailsUi
+import com.kerymov.ui_room.models.RoomParticipantUi
 import com.kerymov.ui_room.models.SettingsUi
 import com.kerymov.ui_room.utils.EmptyTextToolbar
 import com.kerymov.ui_room.utils.MAX_TIME_LENGTH
@@ -129,6 +135,7 @@ import com.kerymov.ui_room.utils.toWcaNotation
 import com.kerymov.ui_room.viewModels.RoomUiState
 import com.kerymov.ui_room.viewModels.RoomViewModel
 import com.kerymov.ui_room.viewModels.TimerMode
+import com.kerymov.ui_room.viewModels.WaitingStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -140,11 +147,31 @@ fun RoomScreen(
     roomViewModel: RoomViewModel = viewModel(),
 ) {
     val roomUiState = roomViewModel.uiState.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val resultsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val managementSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> roomViewModel.onAppBackgrounded()
+                Lifecycle.Event.ON_START -> roomViewModel.onAppForegrounded()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     BackHandler {
-        roomViewModel.toggleExitConfirmationDialog(true)
+        if (roomUiState.value.disconnectReason != null) {
+            roomViewModel.leaveRoom(onExit)
+        } else {
+            roomViewModel.toggleExitConfirmationDialog(true)
+        }
     }
 
     val isExitConfirmationDialogShown by remember {
@@ -155,14 +182,42 @@ fun RoomScreen(
         derivedStateOf { roomUiState.value.isResultsSheetOpen }
     }
 
-    if (isExitConfirmationDialogShown) {
+    val isManagementSheetOpen by remember {
+        derivedStateOf { roomUiState.value.isManagementSheetOpen }
+    }
+
+    val disconnectReason by remember {
+        derivedStateOf { roomUiState.value.disconnectReason }
+    }
+
+    disconnectReason?.let { reason ->
+        val (title, message) = when (reason) {
+            RoomDisconnectReason.KICKED_BY_ADMIN ->
+                "Removed from room" to "You have been removed from the room by the administrator."
+            RoomDisconnectReason.ROOM_DELETED ->
+                "Room closed" to "This room has been deleted."
+            RoomDisconnectReason.CONNECTED_ELSEWHERE ->
+                "Disconnected" to "You connected to another room from another session."
+        }
+
+        CustomAlertDialog(
+            title = title,
+            message = message,
+            onDismiss = { roomViewModel.leaveRoom(onExit) },
+            onConfirm = { roomViewModel.leaveRoom(onExit) },
+            dismissButtonText = "",
+            confirmButtonText = "OK"
+        )
+    }
+
+    if (isExitConfirmationDialogShown && disconnectReason == null) {
         CustomAlertDialog(
             title = "Leave the room",
             message = "Do you really want to leave the room?",
             onDismiss = { roomViewModel.toggleExitConfirmationDialog(false) },
             onConfirm = {
                 roomViewModel.toggleExitConfirmationDialog(false)
-                onExit()
+                roomViewModel.leaveRoom(onExit)
             },
             dismissButtonText = "Cancel",
             confirmButtonText = "Leave",
@@ -178,17 +233,55 @@ fun RoomScreen(
             onDismissRequest = {
                 roomViewModel.toggleResultsSheet(false)
             },
-            users = roomUiState.value.users,
+            participants = roomUiState.value.resultsParticipants,
             solves = roomUiState.value.solves,
+            hasMoreHistory = roomUiState.value.hasMoreHistory,
+            isLoadingHistory = roomUiState.value.isLoadingHistory,
+            onLoadOlderSolves = roomViewModel::loadOlderSolves,
             modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    if (isManagementSheetOpen && roomUiState.value.isCurrentUserAdmin) {
+        RoomManagementBottomSheet(
+            sheetState = managementSheetState,
+            roomName = roomUiState.value.roomDetails.name,
+            usersLimit = roomUiState.value.roomDetails.settings.usersLimit,
+            participants = roomUiState.value.connectedParticipants,
+            currentUserUid = roomUiState.value.currentUserUid,
+            isForcingNewRound = roomUiState.value.isForcingNewRound,
+            onForceNewRound = roomViewModel::forceNewRound,
+            onTransferAdminRights = roomViewModel::transferAdminRights,
+            onRemoveUser = roomViewModel::removeUser,
+            onDismissRequest = { roomViewModel.toggleManagementSheet(false) },
+            modifier = Modifier.fillMaxWidth()
         )
     }
 
     Scaffold(
         topBar = {
-            if (roomUiState.value.timerState.runnerState == TimerRunnerState.ACTIVE) {
-//                Spacer(modifier = Modifier.height(topAppBarHeight))
-            } else {
+            if (roomUiState.value.timerState.runnerState != TimerRunnerState.ACTIVE) {
+                val actions = buildList {
+                    if (roomUiState.value.isCurrentUserAdmin) {
+                        add(
+                            TopAppBarInteractionItem(
+                                icon = Icons.Rounded.ManageAccounts,
+                                onClick = {
+                                    roomViewModel.toggleManagementSheet(true)
+                                }
+                            )
+                        )
+                    }
+                    add(
+                        TopAppBarInteractionItem(
+                            icon = Icons.Rounded.Timeline,
+                            onClick = {
+                                roomViewModel.toggleResultsSheet(true)
+                            }
+                        )
+                    )
+                }
+
                 TopBar(
                     item = TopAppBarItem(
                         title = "${roomUiState.value.roomDetails.name} - ${roomUiState.value.roomDetails.settings.event.shortName}",
@@ -198,14 +291,7 @@ fun RoomScreen(
                                 roomViewModel.toggleExitConfirmationDialog(true)
                             }
                         ),
-                        actions = listOf(
-                            TopAppBarInteractionItem(
-                                icon = Icons.Rounded.Timeline,
-                                onClick = {
-                                    roomViewModel.toggleResultsSheet(true)
-                                }
-                            )
-                        ),
+                        actions = actions,
                     ),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -216,23 +302,37 @@ fun RoomScreen(
         contentColor = contentColorFor(MaterialTheme.colorScheme.background),
         modifier = Modifier.fillMaxSize()
     ) { contentPadding ->
-        Content(
-            state = roomUiState,
-            onTimerStart = roomViewModel::startTimer,
-            onTimerStop = roomViewModel::stopTimer,
-            onTimerReset = roomViewModel::resetTimer,
-            onTypingTimeTextChange = roomViewModel::updateTypingInputTimeText,
-            onToggleTypingEditingMode = roomViewModel::toggleTypingEditingMode,
-            onUpdatePenalty = roomViewModel::updatePenalty,
-            onSendResultClick = roomViewModel::sendSolveResult,
-            onShowResultsClick = roomViewModel::toggleResultsSheet,
-            onToggleTimerMode = roomViewModel::toggleTimerMode,
-            onToggleActionButtonsVisibility = roomViewModel::toggleActionButtonsVisibility,
+        Box(
             modifier = modifier
                 .padding(contentPadding)
                 .navigationBarsPadding()
                 .fillMaxSize()
-        )
+        ) {
+            Content(
+                state = roomUiState,
+                onTimerStart = roomViewModel::startTimer,
+                onTimerStop = roomViewModel::stopTimer,
+                onTimerReset = roomViewModel::resetTimer,
+                onTypingTimeTextChange = roomViewModel::updateTypingInputTimeText,
+                onToggleTypingEditingMode = roomViewModel::toggleTypingEditingMode,
+                onUpdatePenalty = roomViewModel::updatePenalty,
+                onSendResultClick = roomViewModel::sendSolveResult,
+                onShowResultsClick = roomViewModel::toggleResultsSheet,
+                onToggleTimerMode = roomViewModel::toggleTimerMode,
+                onToggleActionButtonsVisibility = roomViewModel::toggleActionButtonsVisibility,
+                modifier = Modifier.fillMaxSize()
+            )
+
+            roomUiState.value.errorMessage?.let { message ->
+                ErrorCard(
+                    text = message,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(12.dp)
+                        .clickable { roomViewModel.clearError() }
+                )
+            }
+        }
     }
 }
 
@@ -324,6 +424,7 @@ private fun Content(
                         try {
                             awaitRelease()
 
+                            isTimerPressed = false
                             timerColor.value = defaultTimerColor
                             preparationJob.cancel()
 
@@ -332,7 +433,9 @@ private fun Content(
                                 onTimerReset()
                                 onTimerStart()
                             }
-                        } catch (e: Exception) {
+                        } catch (_: Exception) {
+                            isTimerPressed = false
+                            timerColor.value = defaultTimerColor
                             onTimerReset()
                             preparationJob.cancel()
                         }
@@ -357,12 +460,15 @@ private fun Content(
         LaunchedEffect(
             state.value.timerState.runnerState,
             state.value.typingState.isInEditingMode,
+            state.value.typingState.inputTimeText,
+            state.value.isWaitingForNewScramble,
             timerMode
         ) {
-            when(timerMode) {
-                TimerMode.TIMER -> onToggleActionButtonsVisibility(state.value.timerState.runnerState == TimerRunnerState.STOPPED)
-                TimerMode.TYPING -> onToggleActionButtonsVisibility(!typingState.value.isInEditingMode && typingState.value.inputTimeText.isNotBlank())
+            val shouldShowButtons = !state.value.isWaitingForNewScramble && when (timerMode) {
+                TimerMode.TIMER -> state.value.timerState.runnerState == TimerRunnerState.STOPPED
+                TimerMode.TYPING -> !typingState.value.isInEditingMode && typingState.value.inputTimeText.isNotBlank()
             }
+            onToggleActionButtonsVisibility(shouldShowButtons)
         }
 
         ConstraintLayout(
@@ -404,22 +510,21 @@ private fun Content(
                         },
                         leftIcon = IconSource.Vector(Icons.Rounded.Timer),
                         rightIcon = IconSource.Vector(Icons.Rounded.Keyboard),
-                        leftContentDescription = "Manual Mode",
-                        rightContentDescription = "Timer Mode",
+                        leftContentDescription = "Timer Mode",
+                        rightContentDescription = "Manual Mode",
                         enabled = !isTimerActive && !typingState.value.isInEditingMode,
-                        modifier = Modifier
-                            .height(48.dp)
+                        modifier = Modifier.height(48.dp)
                     )
 
-                    val users = remember {
-                        derivedStateOf { state.value.users }
+                    val participants = remember {
+                        derivedStateOf { state.value.connectedParticipants }
                     }
                     val currentSolveResults = remember {
                         derivedStateOf { state.value.currentSolve?.results }
                     }
 
                     CurrentSolveResults(
-                        users = users.value,
+                        participants = participants.value,
                         results = currentSolveResults.value ?: emptyList(),
                         listState = resultsListState,
                         onShowResultsClick = { onShowResultsClick(true) },
@@ -444,7 +549,9 @@ private fun Content(
             ) {
                 ScrambleView(
                     scramble = state.value.currentSolve?.scramble,
-                    isWaitingForNewScramble = state.value.isWaitingForNewScramble,
+                    waitingStatus = state.value.waitingStatus,
+                    acknowledgedUsersCount = state.value.acknowledgedUsersCount,
+                    requiredAckUsersCount = state.value.requiredAckUsersCount,
                 )
             }
 
@@ -521,7 +628,7 @@ private fun Content(
                     }
             ) {
                 SolveManagementButtons(
-                    penalty = when(timerMode) {
+                    penalty = when (timerMode) {
                         TimerMode.TIMER -> state.value.timerState.penalty
                         TimerMode.TYPING -> typingState.value.penalty
                     },
@@ -530,9 +637,6 @@ private fun Content(
                     },
                     onSendResultClick = {
                         onSendResultClick()
-                        onTimerReset()
-
-                        onToggleActionButtonsVisibility(false)
                     }
                 )
             }
@@ -552,17 +656,21 @@ private fun Content(
             ) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
-                    modifier = Modifier
-                        .height(IntrinsicSize.Min)
+                    modifier = Modifier.height(IntrinsicSize.Min)
                 ) {
                     InfoCard(
                         modifier = Modifier
                             .fillMaxHeight()
                             .weight(1f)
                     ) {
-                        ScrambleImageCanvas(
-                            image = state.value.currentSolve?.scramble?.image ?: ScrambleUi.Image(listOf()),
-                            event = state.value.roomDetails.settings.event,
+                        val visibleSvg = if (state.value.isCurrentRoundReady) {
+                            state.value.currentSolve?.scramble?.imageSvg
+                        } else {
+                            null
+                        }
+
+                        ScrambleImage(
+                            svg = visibleSvg,
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
@@ -573,10 +681,17 @@ private fun Content(
                             .weight(1f)
                     ) {
                         val localUser = LocalUser.current
+                        val currentUserUid = state.value.currentUserUid.ifBlank { localUser?.uid.orEmpty() }
 
                         UserStatistics(
                             results = state.value.solves.flatMap { solve ->
-                                solve.results.filter { it.userName == localUser?.username }
+                                solve.results.filter { result ->
+                                    if (currentUserUid.isNotBlank() && result.userUid.isNotBlank()) {
+                                        result.userUid == currentUserUid
+                                    } else {
+                                        result.userName == localUser?.username
+                                    }
+                                }
                             },
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -692,7 +807,7 @@ private fun TypingSolveView(
 
 @Composable
 private fun CurrentSolveResults(
-    users: List<String>,
+    participants: List<RoomParticipantUi>,
     results: List<ResultUi>,
     listState: LazyListState,
     onShowResultsClick: () -> Unit,
@@ -724,8 +839,17 @@ private fun CurrentSolveResults(
             onShowResultsClick()
         }
 ) {
-    items(users) { username ->
-        val result = results.find { it.userName == username }
+    items(
+        items = participants,
+        key = { it.uid.ifBlank { it.username } }
+    ) { participant ->
+        val result = results.find { res ->
+            if (participant.uid.isNotBlank() && res.userUid.isNotBlank()) {
+                res.userUid == participant.uid
+            } else {
+                res.userName == participant.username
+            }
+        }
         val (time, penalty) = result?.time to result?.penalty
 
         val formattedResult = time?.let {
@@ -733,8 +857,9 @@ private fun CurrentSolveResults(
         } ?: RESULT_PLACEHOLDER
 
         ResultPill(
-            username = username,
-            result = formattedResult
+            username = participant.username,
+            result = formattedResult,
+            isAdmin = participant.isAdmin
         )
     }
 }
@@ -742,15 +867,20 @@ private fun CurrentSolveResults(
 @Composable
 private fun ResultPill(
     username: String,
-    result: String
+    result: String,
+    isAdmin: Boolean = false
 ) = Surface(
     shape = RoundedCornerShape(100),
-    border = BorderStroke(width = 2.dp, color = MaterialTheme.colorScheme.primary),
+    border = BorderStroke(
+        width = 2.dp,
+        color = if (isAdmin) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+    ),
     color = MaterialTheme.colorScheme.primaryContainer,
     contentColor = MaterialTheme.colorScheme.onPrimary,
 ) {
+    val label = if (isAdmin) "★ $username: $result" else "$username: $result"
     Text(
-        text = "$username: $result",
+        text = label,
         style = MaterialTheme.typography.labelLarge,
         color = MaterialTheme.colorScheme.onBackground,
         textAlign = TextAlign.Center,
@@ -763,31 +893,62 @@ private fun ResultPill(
 @Composable
 private fun ScrambleView(
     scramble: ScrambleUi?,
-    isWaitingForNewScramble: Boolean,
+    waitingStatus: WaitingStatus,
+    acknowledgedUsersCount: Int,
+    requiredAckUsersCount: Int,
     modifier: Modifier = Modifier,
     contentColor: Color = contentColorFor(backgroundColor = MaterialTheme.colorScheme.background)
 ) = Box(
     contentAlignment = Alignment.Center,
     modifier = modifier
 ) {
-    if (scramble == null || isWaitingForNewScramble) {
-        Text(
-            text = "Waiting for a scramble...",
-            style = MaterialTheme.typography.scramble,
-            color = contentColor,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth()
-        )
-    } else {
-        val scrambleText = scramble.scramble.replace(" ", " ".repeat(2))
-        Text(
-            text = scrambleText,
-            style = MaterialTheme.typography.scramble,
-            color = contentColor,
-            textAlign = TextAlign.Center,
-            overflow = TextOverflow.Ellipsis,
-            modifier = modifier.fillMaxWidth()
-        )
+    when {
+        scramble == null || waitingStatus == WaitingStatus.LOADING_SCRAMBLE -> {
+            Text(
+                text = "Waiting for a scramble...",
+                style = MaterialTheme.typography.scramble,
+                color = contentColor,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        waitingStatus == WaitingStatus.SYNCING_SCRAMBLE -> {
+            val progressText = if (requiredAckUsersCount > 0) {
+                "Syncing scramble ($acknowledgedUsersCount/$requiredAckUsersCount)..."
+            } else {
+                "Syncing scramble..."
+            }
+            Text(
+                text = progressText,
+                style = MaterialTheme.typography.scramble,
+                color = contentColor,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        waitingStatus == WaitingStatus.WAITING_FOR_OTHERS -> {
+            Text(
+                text = "Waiting for other participants...",
+                style = MaterialTheme.typography.scramble,
+                color = contentColor,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        else -> {
+            val scrambleText = scramble.scramble.replace(" ", " ".repeat(2))
+            Text(
+                text = scrambleText,
+                style = MaterialTheme.typography.scramble,
+                color = contentColor,
+                textAlign = TextAlign.Center,
+                overflow = TextOverflow.Ellipsis,
+                modifier = modifier.fillMaxWidth()
+            )
+        }
     }
 }
 
@@ -873,54 +1034,7 @@ private fun UserStatistics(
 @Composable
 private fun PreviewRoomScreenContent() {
     val scramble =
-        "F2 D2 L2 D U2 R2 U' B2 R2 F' D' F R' U B' U F' U2 R2 U' B2 R2 F' D' F R' U B' U F' " +
-                "U2 R2 U' B2 R2 F' D' F R' U B' U F' U2 R2 U' B2 R2 F' D' F R' U B' U F' U2"
-    val image = ScrambleUi.Image(
-        faces = listOf(
-            ScrambleUi.Face(
-                colors = listOf(
-                    listOf(2, 4, 5),
-                    listOf(3, 0, 4),
-                    listOf(0, 4, 4)
-                )
-            ),
-            ScrambleUi.Face(
-                colors = listOf(
-                    listOf(0, 5, 1),
-                    listOf(0, 1, 0),
-                    listOf(3, 2, 0)
-                )
-            ),
-            ScrambleUi.Face(
-                colors = listOf(
-                    listOf(4, 1, 1),
-                    listOf(2, 2, 5),
-                    listOf(2, 4, 5)
-                )
-            ),
-            ScrambleUi.Face(
-                colors = listOf(
-                    listOf(5, 2, 5),
-                    listOf(3, 3, 3),
-                    listOf(4, 0, 1)
-                )
-            ),
-            ScrambleUi.Face(
-                colors = listOf(
-                    listOf(3, 3, 1),
-                    listOf(1, 4, 5),
-                    listOf(2, 1, 2)
-                )
-            ),
-            ScrambleUi.Face(
-                colors = listOf(
-                    listOf(3, 0, 4),
-                    listOf(2, 5, 1),
-                    listOf(3, 5, 0)
-                )
-            )
-        )
-    )
+        "F2 D2 L2 D U2 R2 U' B2 R2 F' D' F R' U B' U F' U2"
 
     RoomsTheme {
         val roomUiState = remember {
@@ -937,39 +1051,22 @@ private fun PreviewRoomScreenContent() {
                         solves = emptyList(),
                         settings = SettingsUi(event = EventUi.THREE_BY_THREE)
                     ),
+                    currentUserUid = "admin-uid",
                     currentSolve = SolveUi(
                         solveNumber = 2,
-                        scramble = ScrambleUi(scramble = scramble, image = image),
+                        scramble = ScrambleUi(scramble = scramble, imageSvg = null),
                         results = listOf(
-                            ResultUi(
-                                "admin",
-                                9830,
-                                PenaltyUi.PLUS_TWO
-                            ),
-                            ResultUi(
-                                "user",
-                                10023,
-                                PenaltyUi.NO_PENALTY
-                            ),
-                            ResultUi(
-                                "username",
-                                9830,
-                                PenaltyUi.DNF
-                            ),
-                            ResultUi(
-                                "long username",
-                                2155,
-                                PenaltyUi.NO_PENALTY
-                            ),
-                            ResultUi(
-                                "guest",
-                                1030,
-                                PenaltyUi.DNF
-                            )
+                            ResultUi("admin-uid", "admin", 9830, PenaltyUi.PLUS_TWO),
+                            ResultUi("user-uid", "user", 10023, PenaltyUi.NO_PENALTY)
                         )
                     ),
                     isWaitingForNewScramble = false,
-                    users = listOf("admin", "user", "username", "long username", "guest"),
+                    waitingStatus = WaitingStatus.NONE,
+                    isCurrentRoundReady = true,
+                    connectedParticipants = listOf(
+                        RoomParticipantUi("admin-uid", "admin", isAdmin = true),
+                        RoomParticipantUi("user-uid", "user", isAdmin = false)
+                    ),
                     solves = emptyList()
                 )
             )
@@ -987,46 +1084,6 @@ private fun PreviewRoomScreenContent() {
             onToggleTimerMode = { },
             onToggleActionButtonsVisibility = { },
             modifier = Modifier.fillMaxSize()
-        )
-    }
-}
-
-@Preview
-@Composable
-private fun CurrentSolveResultsPreview() {
-    RoomsTheme {
-        CurrentSolveResults(
-            users = listOf("admin", "user", "username", "long username", "guest"),
-            results = listOf(
-                ResultUi(
-                    "admin",
-                    9830,
-                    PenaltyUi.PLUS_TWO
-                ),
-                ResultUi(
-                    "user",
-                    10023,
-                    PenaltyUi.NO_PENALTY
-                ),
-                ResultUi(
-                    "username",
-                    9830,
-                    PenaltyUi.DNF
-                ),
-                ResultUi(
-                    "long username",
-                    2155,
-                    PenaltyUi.NO_PENALTY
-                ),
-                ResultUi(
-                    "guest",
-                    1030,
-                    PenaltyUi.DNF
-                )
-            ),
-            listState = rememberLazyListState(),
-            onShowResultsClick = { },
-            modifier = Modifier
         )
     }
 }

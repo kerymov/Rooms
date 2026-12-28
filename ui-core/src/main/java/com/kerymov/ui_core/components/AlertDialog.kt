@@ -69,14 +69,18 @@ fun CustomAlertDialog(
             )
         }
     },
-    dismissButton = {
-        TextButton(onClick = onDismiss) {
-            Text(
-                text = dismissButtonText,
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.dismissButtonColor
-            )
+    dismissButton = if (dismissButtonText.isNotBlank()) {
+        {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = dismissButtonText,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.dismissButtonColor
+                )
+            }
         }
+    } else {
+        null
     },
     containerColor = colors.containerColor
 )

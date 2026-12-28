@@ -10,7 +10,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import com.kerymov.ui_common_speedcubing.models.PenaltyUi
 import java.time.Instant
 import java.time.LocalDateTime
-import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -27,18 +27,7 @@ private enum class SolveDuration(val timeInMills: Long, val formatPattern: Strin
     TEN_SECONDS_AND_MORE(10000, "ss.SS"),
     ONE_MINUTE_AND_MORE(60000, "m:ss.SS"),
     TEN_MINUTES_AND_MORE(600000, "mm:ss.SS"),
-    ONE_HOUR_AND_MORE(3600000, "h:mm:ss.SS")
-}
-
-private enum class TimeRange(val originalTextOffset: Int, val transformedTextOffset: Int) {
-    INITIAL(originalTextOffset = 0, transformedTextOffset = 4),
-    UNDER_TEN_MILLISECONDS(originalTextOffset = 1, transformedTextOffset = 4),
-    UNDER_ONE_SECOND(originalTextOffset = 2, transformedTextOffset = 4),
-    UNDER_TEN_SECONDS(originalTextOffset = 3, transformedTextOffset = 4),
-    UNDER_ONE_MINUTE(originalTextOffset = 4, transformedTextOffset = 5),
-    UNDER_TEN_MINUTES(originalTextOffset = 5, transformedTextOffset = 7),
-    UNDER_ONE_HOUR(originalTextOffset = 6, transformedTextOffset = 8),
-    UNDER_TEN_HOURS(originalTextOffset = 7, transformedTextOffset = 10)
+    ONE_HOUR_AND_MORE(3600000, "H:mm:ss.SS")
 }
 
 internal class TimerOffsetMapping(
@@ -76,10 +65,10 @@ internal class TimerVisualTransformation : VisualTransformation {
     }
 }
 
-object EmptyTextToolbar: TextToolbar {
+object EmptyTextToolbar : TextToolbar {
     override val status: TextToolbarStatus = TextToolbarStatus.Hidden
 
-    override fun hide() {  }
+    override fun hide() {}
 
     override fun showMenu(
         rect: Rect,
@@ -104,17 +93,15 @@ internal fun String.formatStringTimeToStopwatchPattern() = when (this.length) {
 
 internal fun String.formatRawStringTimeToMills(): Long {
     val timeInStopwatchPattern = this.formatStringTimeToStopwatchPattern()
-    val timeInMills = timeInStopwatchPattern.formatTimeToMills()
-
-    return timeInMills
+    return timeInStopwatchPattern.formatTimeToMills()
 }
 
 internal fun Long.formatTimeFromMills(): String {
-    val timeInMills = this
+    val timeInMills = this.coerceAtLeast(0L)
 
     val localDateTime = LocalDateTime.ofInstant(
         Instant.ofEpochMilli(timeInMills),
-        ZoneId.systemDefault()
+        ZoneOffset.UTC
     )
     val pattern = when {
         timeInMills < SolveDuration.TEN_SECONDS_AND_MORE.timeInMills -> SolveDuration.INITIAL_AND_MORE.formatPattern
@@ -125,7 +112,7 @@ internal fun Long.formatTimeFromMills(): String {
     }
     val formatter = DateTimeFormatter.ofPattern(
         pattern,
-        Locale.getDefault()
+        Locale.US
     )
     return localDateTime.format(formatter)
 }
@@ -149,16 +136,16 @@ internal fun String.formatTimeToMills(): Long {
         .toLongOrNull() ?: 0L
 
     return hours * MILLISECONDS_IN_HOUR +
-            minutes * MILLISECONDS_IN_MINUTE +
-            seconds * MILLISECONDS_IN_SECOND +
-            milliseconds * 10
+        minutes * MILLISECONDS_IN_MINUTE +
+        seconds * MILLISECONDS_IN_SECOND +
+        milliseconds * 10
 }
 
 internal fun resultInWcaNotation(time: Long, penalty: PenaltyUi): String {
     return when (penalty) {
         PenaltyUi.PLUS_TWO -> time.formatTimeFromMills() + "+"
         PenaltyUi.DNF -> "DNF(${time.formatTimeFromMills()})"
-        else -> time.formatTimeFromMills()
+        PenaltyUi.NO_PENALTY -> time.formatTimeFromMills()
     }
 }
 

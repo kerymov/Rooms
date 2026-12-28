@@ -4,6 +4,7 @@ import com.kerymov.domain_core.utils.coroutines.DefaultDispatcher
 import dagger.hilt.android.scopes.ViewModelScoped
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,43 +25,52 @@ class TimerRunner @Inject constructor(
     @DefaultDispatcher private val defaultDispatcher: CoroutineDispatcher
 ) {
 
-    private var coroutineScope = CoroutineScope(defaultDispatcher)
+    private var coroutineScope = CoroutineScope(SupervisorJob() + defaultDispatcher)
 
     private val _timerStateFlow = MutableStateFlow(TimerRunnerState.IDLE)
     val timerStateFlow: StateFlow<TimerRunnerState> = _timerStateFlow.asStateFlow()
 
     private val _timeInMillsFlow = MutableStateFlow(0L)
-    val timeInMillsFlow = _timeInMillsFlow.asStateFlow()
+    val timeInMillsFlow: StateFlow<Long> = _timeInMillsFlow.asStateFlow()
 
-    private var lastTimestamp = 0L
+    private var startTimeNanos = 0L
 
     fun start() {
         if (_timerStateFlow.value == TimerRunnerState.ACTIVE) return
 
         coroutineScope.launch {
-            lastTimestamp = System.currentTimeMillis()
-            this@TimerRunner._timerStateFlow.update { TimerRunnerState.ACTIVE }
+            startTimeNanos = System.nanoTime()
+            _timeInMillsFlow.value = 0L
+            _timerStateFlow.update { TimerRunnerState.ACTIVE }
 
-            while (this@TimerRunner._timerStateFlow.value == TimerRunnerState.ACTIVE) {
+            while (_timerStateFlow.value == TimerRunnerState.ACTIVE) {
                 delay(10L)
-                _timeInMillsFlow.update {
-                    it + System.currentTimeMillis() - lastTimestamp
+                if (_timerStateFlow.value == TimerRunnerState.ACTIVE) {
+                    val elapsedMillis = (System.nanoTime() - startTimeNanos) / NANOS_IN_MILLISECOND
+                    _timeInMillsFlow.value = elapsedMillis.coerceAtLeast(0L)
                 }
-                lastTimestamp = System.currentTimeMillis()
             }
         }
     }
 
     fun stop() {
+        if (_timerStateFlow.value == TimerRunnerState.ACTIVE) {
+            val elapsedMillis = (System.nanoTime() - startTimeNanos) / NANOS_IN_MILLISECOND
+            _timeInMillsFlow.value = elapsedMillis.coerceAtLeast(0L)
+        }
         coroutineScope.cancel()
         _timerStateFlow.update { TimerRunnerState.STOPPED }
     }
 
     fun reset() {
         coroutineScope.cancel()
-        coroutineScope = CoroutineScope(defaultDispatcher)
-        _timeInMillsFlow.update { 0L }
-        lastTimestamp = 0L
+        coroutineScope = CoroutineScope(SupervisorJob() + defaultDispatcher)
+        _timeInMillsFlow.value = 0L
+        startTimeNanos = 0L
         _timerStateFlow.update { TimerRunnerState.IDLE }
+    }
+
+    private companion object {
+        const val NANOS_IN_MILLISECOND = 1_000_000L
     }
 }

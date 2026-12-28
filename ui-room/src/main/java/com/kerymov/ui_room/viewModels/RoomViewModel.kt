@@ -3,24 +3,40 @@ package com.kerymov.ui_room.viewModels
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.kerymov.domain_common_speedcubing.models.Penalty
 import com.kerymov.domain_common_speedcubing.utils.PenaltyManager
-import com.kerymov.ui_common_speedcubing.utils.TimerPenaltyManager
+import com.kerymov.domain_core.exceptions.AppException
+import com.kerymov.domain_core.exceptions.CommonException
+import com.kerymov.domain_core.user.UserProvider
+import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_core.utils.coroutines.IoDispatcher
-import com.kerymov.domain_room.useCases.AskForNewSolveUseCase
-import com.kerymov.domain_room.useCases.GetFinishedSolvesUseCase
-import com.kerymov.domain_room.useCases.GetLeftUsersUseCase
-import com.kerymov.domain_room.useCases.GetNewResultsUseCase
-import com.kerymov.domain_room.useCases.GetNewUsersUseCase
+import com.kerymov.domain_room.exceptions.RoomException
+import com.kerymov.domain_room.models.RoomDisconnectReason
+import com.kerymov.domain_room.models.RoomSession
+import com.kerymov.domain_room.models.RoomSessionEvent
+import com.kerymov.domain_room.useCases.AcknowledgeScrambleUseCase
+import com.kerymov.domain_room.useCases.FetchSolvesHistoryUseCase
+import com.kerymov.domain_room.useCases.ForceNewRoundUseCase
 import com.kerymov.domain_room.useCases.JoinRoomUseCase
 import com.kerymov.domain_room.useCases.LeaveRoomUseCase
+import com.kerymov.domain_room.useCases.ObserveRoomSessionUseCase
+import com.kerymov.domain_room.useCases.PrewarmScrambleUseCase
+import com.kerymov.domain_room.useCases.PruneStaleUsersUseCase
+import com.kerymov.domain_room.useCases.PublishNextRoundUseCase
+import com.kerymov.domain_room.useCases.RemoveUserUseCase
+import com.kerymov.domain_room.useCases.SendHeartbeatUseCase
 import com.kerymov.domain_room.useCases.SendSolveResultUseCase
+import com.kerymov.domain_room.useCases.TransferAdminRightsUseCase
 import com.kerymov.ui_common_speedcubing.mappers.mapToDomainModel
 import com.kerymov.ui_common_speedcubing.mappers.mapToUiModel
 import com.kerymov.ui_common_speedcubing.models.PenaltyUi
 import com.kerymov.ui_common_speedcubing.models.SolveUi
+import com.kerymov.ui_common_speedcubing.utils.TimerPenaltyManager
 import com.kerymov.ui_room.mappers.mapToDomainModel
+import com.kerymov.ui_room.mappers.mapToUiModel
 import com.kerymov.ui_room.models.NewSolveResultUi
 import com.kerymov.ui_room.models.RoomDetailsUi
+import com.kerymov.ui_room.models.RoomParticipantUi
 import com.kerymov.ui_room.utils.MAX_TIME_LENGTH
 import com.kerymov.ui_room.utils.TimerRunner
 import com.kerymov.ui_room.utils.TimerRunnerState
@@ -35,16 +51,18 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Immutable
 enum class TimerMode(val label: String) {
@@ -84,13 +102,26 @@ data class Timer(
 @Immutable
 data class Typing(
     val inputTimeText: String = "",
-    val formattedTime: String = inputTimeText.formatStringTimeToStopwatchPattern(),
     val isInEditingMode: Boolean = false,
     override val penalty: PenaltyUi = PenaltyUi.NO_PENALTY,
-) : TimerState {
+) : TimerState, PenaltyManager by TimerPenaltyManager() {
+
+    private val rawTimeInMilliseconds: Long
+        get() = inputTimeText.formatRawStringTimeToMills()
 
     override val timeInMilliseconds: Long
-        get() = inputTimeText.formatRawStringTimeToMills()
+        get() = updateTimeWithPenalty(
+            time = rawTimeInMilliseconds,
+            currentPenalty = Penalty.NO_PENALTY,
+            newPenalty = penalty.mapToDomainModel()
+        )
+
+    val formattedTime: String
+        get() = when {
+            isInEditingMode -> inputTimeText.formatStringTimeToStopwatchPattern()
+            penalty == PenaltyUi.PLUS_TWO && inputTimeText.isNotBlank() -> timeInMilliseconds.formatTimeFromMills()
+            else -> inputTimeText.formatStringTimeToStopwatchPattern()
+        }
 
     fun toggleEditing(isEditing: Boolean): Typing {
         return this.copy(isInEditingMode = isEditing)
@@ -102,173 +133,564 @@ data class Typing(
 }
 
 @Immutable
+enum class WaitingStatus {
+    NONE,
+    LOADING_SCRAMBLE,
+    SYNCING_SCRAMBLE,
+    WAITING_FOR_OTHERS
+}
+
+@Immutable
 data class RoomUiState(
     val roomDetails: RoomDetailsUi,
+    val currentUserUid: String = "",
+    val administratorUid: String = roomDetails.administratorUid,
+    val administratorName: String = roomDetails.administratorName,
     val currentSolve: SolveUi? = null,
     val timerMode: TimerMode = TimerMode.TIMER,
     val timerState: Timer = Timer(),
     val typingState: Typing = Typing(),
     val isWaitingForNewScramble: Boolean = true,
+    val waitingStatus: WaitingStatus = WaitingStatus.LOADING_SCRAMBLE,
+    val isCurrentRoundReady: Boolean = false,
+    val acknowledgedUsersCount: Int = 0,
+    val requiredAckUsersCount: Int = 0,
     val isActionButtonsVisible: Boolean = false,
     val isExitConfirmationDialogShown: Boolean = false,
     val isResultsSheetOpen: Boolean = false,
-    val users: List<String> = emptyList(),
-    val solves: List<SolveUi> = emptyList()
-)
+    val isManagementSheetOpen: Boolean = false,
+    val isForcingNewRound: Boolean = false,
+    val isSubmittingResult: Boolean = false,
+    val hasMoreHistory: Boolean = false,
+    val isLoadingHistory: Boolean = false,
+    val connectedParticipants: List<RoomParticipantUi> = emptyList(),
+    val allParticipantNames: Map<String, String> = emptyMap(),
+    val solves: List<SolveUi> = emptyList(),
+    val disconnectReason: RoomDisconnectReason? = null,
+    val errorMessage: String? = null
+) {
+    val isCurrentUserAdmin: Boolean
+        get() = currentUserUid.isNotBlank() && currentUserUid == administratorUid
+
+    val users: List<String>
+        get() = connectedParticipants.map { it.username }
+
+    val resultsParticipants: List<Pair<String, String>>
+        get() {
+            val ordered = LinkedHashMap<String, String>()
+            connectedParticipants.forEach { ordered[it.uid] = it.username }
+            allParticipantNames.forEach { (uid, name) ->
+                if (name.isNotBlank()) ordered.putIfAbsent(uid, name)
+            }
+            solves.forEach { solve ->
+                solve.results.forEach { result ->
+                    val key = result.userUid.ifBlank { result.userName }
+                    if (result.userName.isNotBlank()) ordered.putIfAbsent(key, result.userName)
+                }
+            }
+            return ordered.entries.map { it.key to it.value }
+        }
+}
 
 @HiltViewModel(assistedFactory = RoomViewModel.Factory::class)
 class RoomViewModel @AssistedInject constructor(
     @Assisted private val roomDetails: RoomDetailsUi,
     private val timerRunner: TimerRunner,
+    private val userProvider: UserProvider,
     private val joinRoomUseCase: JoinRoomUseCase,
     private val leaveRoomUseCase: LeaveRoomUseCase,
-    private val getNewUsersUseCase: GetNewUsersUseCase,
-    private val getLeftUsersUseCase: GetLeftUsersUseCase,
-    private val getFinishedSolvesUseCase: GetFinishedSolvesUseCase,
-    private val getNewResultsUseCase: GetNewResultsUseCase,
+    private val observeRoomSessionUseCase: ObserveRoomSessionUseCase,
+    private val fetchSolvesHistoryUseCase: FetchSolvesHistoryUseCase,
     private val sendSolveResultUseCase: SendSolveResultUseCase,
-    private val askForNewSolveUseCase: AskForNewSolveUseCase,
+    private val sendHeartbeatUseCase: SendHeartbeatUseCase,
+    private val pruneStaleUsersUseCase: PruneStaleUsersUseCase,
+    private val publishNextRoundUseCase: PublishNextRoundUseCase,
+    private val acknowledgeScrambleUseCase: AcknowledgeScrambleUseCase,
+    private val forceNewRoundUseCase: ForceNewRoundUseCase,
+    private val removeUserUseCase: RemoveUserUseCase,
+    private val transferAdminRightsUseCase: TransferAdminRightsUseCase,
+    private val prewarmScrambleUseCase: PrewarmScrambleUseCase,
     @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(RoomUiState(roomDetails))
     val uiState: StateFlow<RoomUiState> = _uiState.asStateFlow()
 
+    private val hasLeftRoom = AtomicBoolean(false)
+    private val solvesByNumber = LinkedHashMap<Int, SolveUi>()
+    private val acknowledgedSolveNumbers = mutableSetOf<Int>()
+
+    @Volatile
+    private var latestSession: RoomSession? = null
+    private var lastSeenSolveNumber: Int = 0
+    private var publishingForExpectedSolveNumber: Int? = null
+    private var lastPruneAttemptMillis: Long = 0L
+
+    private var timerJob: Job? = null
+    private var observeSessionJob: Job? = null
+    private var heartbeatJob: Job? = null
+    private var pruningJob: Job? = null
+    private var backgroundDisconnectJob: Job? = null
+
     init {
         initUiState()
-
-        joinRoom(roomName = roomDetails.name) {
-            askForNewSolve(roomId = roomDetails.id)
-        }
-
-        getNewUsers()
-        getLeftUsers()
-        getFinishedSolves()
-        getNewResults()
-
         getTimerRunnerState()
+        connectToRoom()
     }
 
     private fun initUiState() {
-        _uiState.update { uiState ->
-            uiState.copy(
-                users = roomDetails.connectedUserNames,
-                solves = roomDetails.solves,
+        roomDetails.solves.forEach { solve ->
+            solvesByNumber[solve.solveNumber] = solve
+        }
+        _uiState.update { state ->
+            state.copy(
+                solves = sortedSolves(),
                 currentSolve = roomDetails.solves.lastOrNull(),
-                isWaitingForNewScramble = roomDetails.solves.lastOrNull() == null
+                isWaitingForNewScramble = true,
+                waitingStatus = WaitingStatus.LOADING_SCRAMBLE
             )
         }
     }
 
-    fun sendSolveResult() = viewModelScope.launch(ioDispatcher) {
-        val result = with(_uiState.value) {
-            val (timeInMilliseconds, penalty) = when (timerMode) {
-                TimerMode.TIMER -> timerState.timeInMilliseconds to timerState.penalty
-                TimerMode.TYPING -> typingState.timeInMilliseconds to typingState.penalty
-            }
+    private fun connectToRoom() {
+        viewModelScope.launch(ioDispatcher) {
+            val uid = userProvider.userUid.firstOrNull().orEmpty()
+            _uiState.update { it.copy(currentUserUid = uid) }
 
-            NewSolveResultUi(
-                roomId = roomDetails.id,
-                solveNumber = currentSolve?.solveNumber ?: 1,
-                timeInMilliseconds = timeInMilliseconds,
-                penalty = penalty
+            when (val joinResult = joinRoomUseCase(roomDetails.id)) {
+                is BaseResult.Success -> {
+                    loadInitialHistory()
+                    startObservingRoomSession()
+                    startHeartbeatLoop()
+                    startStaleUserPruningLoop()
+                }
+
+                is BaseResult.Error -> {
+                    _uiState.update {
+                        it.copy(errorMessage = joinResult.exception.toUserMessage("Failed to join room"))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadInitialHistory() {
+        viewModelScope.launch(ioDispatcher) {
+            when (val result = fetchSolvesHistoryUseCase(roomDetails.id, beforeSolveNumber = null, limit = INITIAL_HISTORY_LIMIT)) {
+                is BaseResult.Success -> {
+                    val fetched = result.data.map { it.mapToUiModel() }
+                    synchronized(solvesByNumber) {
+                        fetched.forEach { solve ->
+                            val existing = solvesByNumber[solve.solveNumber]
+                            // Preserve SVG if live listener already rendered it for current solve
+                            solvesByNumber[solve.solveNumber] = if (existing?.scramble?.imageSvg != null && solve.scramble.imageSvg == null) {
+                                solve.copy(scramble = solve.scramble.copy(imageSvg = existing.scramble.imageSvg))
+                            } else {
+                                solve
+                            }
+                        }
+                    }
+                    val oldestSolveNumber = fetched.minOfOrNull { it.solveNumber } ?: 1
+                    _uiState.update { state ->
+                        state.copy(
+                            solves = sortedSolves(),
+                            hasMoreHistory = fetched.size >= INITIAL_HISTORY_LIMIT && oldestSolveNumber > 1
+                        )
+                    }
+                }
+
+                is BaseResult.Error -> {
+                    // Non-fatal: live session continues even if history fetch fails
+                }
+            }
+        }
+    }
+
+    fun loadOlderSolves() {
+        val currentState = _uiState.value
+        if (currentState.isLoadingHistory || !currentState.hasMoreHistory) return
+
+        val oldestLoaded = synchronized(solvesByNumber) {
+            solvesByNumber.keys.minOrNull()
+        } ?: return
+
+        if (oldestLoaded <= 1) {
+            _uiState.update { it.copy(hasMoreHistory = false) }
+            return
+        }
+
+        _uiState.update { it.copy(isLoadingHistory = true) }
+        viewModelScope.launch(ioDispatcher) {
+            when (
+                val result = fetchSolvesHistoryUseCase(
+                    roomId = roomDetails.id,
+                    beforeSolveNumber = oldestLoaded,
+                    limit = HISTORY_PAGE_SIZE
+                )
+            ) {
+                is BaseResult.Success -> {
+                    val fetched = result.data.map { it.mapToUiModel() }
+                    synchronized(solvesByNumber) {
+                        fetched.forEach { solve ->
+                            solvesByNumber.putIfAbsent(solve.solveNumber, solve)
+                        }
+                    }
+                    val newOldest = synchronized(solvesByNumber) { solvesByNumber.keys.minOrNull() } ?: 1
+                    _uiState.update { state ->
+                        state.copy(
+                            solves = sortedSolves(),
+                            hasMoreHistory = fetched.size >= HISTORY_PAGE_SIZE && newOldest > 1,
+                            isLoadingHistory = false
+                        )
+                    }
+                }
+
+                is BaseResult.Error -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            isLoadingHistory = false,
+                            errorMessage = result.exception.toUserMessage("Failed to load older solves")
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startObservingRoomSession() {
+        observeSessionJob?.cancel()
+        observeSessionJob = viewModelScope.launch(ioDispatcher) {
+            observeRoomSessionUseCase(roomDetails.id).collect { result ->
+                when (result) {
+                    is BaseResult.Success -> {
+                        when (val event = result.data) {
+                            is RoomSessionEvent.Active -> handleActiveSession(event.session)
+                            is RoomSessionEvent.Disconnected -> handleDisconnected(event.reason)
+                        }
+                    }
+
+                    is BaseResult.Error -> {
+                        _uiState.update {
+                            it.copy(errorMessage = result.exception.toUserMessage("Connection error"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleActiveSession(session: RoomSession) {
+        latestSession = session
+        val currentUid = _uiState.value.currentUserUid
+        val isAdmin = currentUid.isNotBlank() && currentUid == session.administratorUid
+
+        val currentSolveUi = session.currentSolve?.mapToUiModel()
+        if (currentSolveUi != null) {
+            synchronized(solvesByNumber) {
+                solvesByNumber[currentSolveUi.solveNumber] = currentSolveUi
+            }
+        }
+
+        val isNewRound = session.currentSolveNumber > 0 && session.currentSolveNumber != lastSeenSolveNumber
+        if (isNewRound) {
+            lastSeenSolveNumber = session.currentSolveNumber
+            publishingForExpectedSolveNumber = null
+            resetTimerAndTypingStates()
+            if (_uiState.value.timerMode == TimerMode.TIMER) {
+                getTimerRunnerState()
+            }
+        }
+
+        // Acknowledge scramble receipt once the scramble + local SVG are ready
+        if (currentSolveUi != null && !session.hasCurrentUserAcknowledged) {
+            val solveNum = currentSolveUi.solveNumber
+            if (acknowledgedSolveNumbers.add(solveNum)) {
+                viewModelScope.launch(ioDispatcher) {
+                    val ackResult = acknowledgeScrambleUseCase(roomDetails.id, solveNum)
+                    if (ackResult is BaseResult.Error) {
+                        acknowledgedSolveNumbers.remove(solveNum)
+                    }
+                }
+            }
+        }
+
+        // Admin-only scramble generation & round publication
+        if (isAdmin) {
+            val shouldPublishNextRound = session.currentSolveNumber == 0 ||
+                session.areAllConnectedUsersFinishedCurrentSolve
+
+            if (shouldPublishNextRound && publishingForExpectedSolveNumber != session.currentSolveNumber) {
+                val expectedSolveNumber = session.currentSolveNumber
+                publishingForExpectedSolveNumber = expectedSolveNumber
+                viewModelScope.launch(ioDispatcher) {
+                    when (val publishResult = publishNextRoundUseCase(roomDetails.id, expectedSolveNumber, session.event)) {
+                        is BaseResult.Success -> {
+                            launch { prewarmScrambleUseCase(session.event) }
+                        }
+
+                        is BaseResult.Error -> {
+                            if (publishingForExpectedSolveNumber == expectedSolveNumber) {
+                                publishingForExpectedSolveNumber = null
+                            }
+                        }
+                    }
+                }
+            } else if (session.currentSolveNumber > 0) {
+                viewModelScope.launch(ioDispatcher) {
+                    prewarmScrambleUseCase(session.event)
+                }
+            }
+        }
+
+        val hasCurrentUserSolvedCurrentRound = currentSolveUi?.results?.any { result ->
+            currentUid.isNotBlank() && result.userUid == currentUid
+        } == true
+
+        val waitingStatus = when {
+            currentSolveUi == null -> WaitingStatus.LOADING_SCRAMBLE
+            !session.isCurrentRoundReady -> WaitingStatus.SYNCING_SCRAMBLE
+            hasCurrentUserSolvedCurrentRound -> WaitingStatus.WAITING_FOR_OTHERS
+            else -> WaitingStatus.NONE
+        }
+
+        _uiState.update { state ->
+            state.copy(
+                administratorUid = session.administratorUid,
+                administratorName = session.administratorName,
+                currentSolve = currentSolveUi,
+                isCurrentRoundReady = session.isCurrentRoundReady,
+                acknowledgedUsersCount = session.acknowledgedUsersCount,
+                requiredAckUsersCount = session.requiredAckUsersCount,
+                isWaitingForNewScramble = waitingStatus != WaitingStatus.NONE,
+                waitingStatus = waitingStatus,
+                connectedParticipants = session.connectedUsers.map { it.mapToUiModel() },
+                allParticipantNames = session.allParticipantNames,
+                solves = sortedSolves(),
+                isManagementSheetOpen = state.isManagementSheetOpen && isAdmin,
+                isActionButtonsVisible = if (isNewRound) false else state.isActionButtonsVisible,
+                errorMessage = null
             )
         }
-        sendSolveResultUseCase.invoke(result.mapToDomainModel())
+    }
+
+    private fun handleDisconnected(reason: RoomDisconnectReason) {
+        if (hasLeftRoom.get()) return
+
+        stopBackgroundLoops()
+        timerJob?.cancel()
+        timerRunner.stop()
+        _uiState.update { state ->
+            state.copy(
+                disconnectReason = reason,
+                isManagementSheetOpen = false,
+                isExitConfirmationDialogShown = false
+            )
+        }
+    }
+
+    private fun startHeartbeatLoop() {
+        heartbeatJob?.cancel()
+        heartbeatJob = viewModelScope.launch(ioDispatcher) {
+            while (isActive && !hasLeftRoom.get()) {
+                delay(HEARTBEAT_INTERVAL_MS)
+                if (!hasLeftRoom.get()) {
+                    sendHeartbeatUseCase(roomDetails.id)
+                }
+            }
+        }
+    }
+
+    private fun startStaleUserPruningLoop() {
+        pruningJob?.cancel()
+        pruningJob = viewModelScope.launch(ioDispatcher) {
+            while (isActive && !hasLeftRoom.get()) {
+                delay(STALE_PRUNE_CHECK_INTERVAL_MS)
+                tryPruneStaleUsersIfResponsible()
+            }
+        }
+    }
+
+    internal suspend fun tryPruneStaleUsersIfResponsible(nowMillis: Long = System.currentTimeMillis()) {
+        val session = latestSession ?: return
+        if (!session.hasStaleUsers && !session.isAdminStaleOrAbsent) return
+        if (nowMillis - lastPruneAttemptMillis < STALE_PRUNE_COOLDOWN_MS) return
+
+        val currentUid = _uiState.value.currentUserUid
+        if (currentUid.isBlank()) return
+
+        val isResponsible = if (!session.isAdminStaleOrAbsent) {
+            // Primary owner: only the active admin prunes stale users
+            currentUid == session.administratorUid
+        } else {
+            // Fallback owner: only lexicographically lowest active UID prunes when admin is stale/absent
+            val lowestActiveUid = session.connectedUsers.minOfOrNull { it.uid }
+            currentUid == lowestActiveUid
+        }
+
+        if (!isResponsible) return
+
+        lastPruneAttemptMillis = nowMillis
+        pruneStaleUsersUseCase(roomDetails.id)
+    }
+
+    fun onAppBackgrounded() {
+        if (hasLeftRoom.get()) return
+        heartbeatJob?.cancel()
+        backgroundDisconnectJob?.cancel()
+        backgroundDisconnectJob = viewModelScope.launch(ioDispatcher) {
+            delay(BACKGROUND_GRACE_PERIOD_MS)
+            if (!hasLeftRoom.get()) {
+                leaveRoom()
+            }
+        }
+    }
+
+    fun onAppForegrounded() {
+        backgroundDisconnectJob?.cancel()
+        backgroundDisconnectJob = null
+        if (hasLeftRoom.get()) return
+
+        viewModelScope.launch(ioDispatcher) {
+            sendHeartbeatUseCase(roomDetails.id)
+        }
+        startHeartbeatLoop()
+    }
+
+    fun sendSolveResult() {
+        val currentState = _uiState.value
+        val activeSolve = currentState.currentSolve ?: return
+        if (currentState.isSubmittingResult || currentState.isWaitingForNewScramble) return
+
+        // Capture time & penalty synchronously BEFORE resetting timer/typing state
+        val (timeInMilliseconds, penalty) = when (currentState.timerMode) {
+            TimerMode.TIMER -> currentState.timerState.timeInMilliseconds to currentState.timerState.penalty
+            TimerMode.TYPING -> currentState.typingState.timeInMilliseconds to currentState.typingState.penalty
+        }
+
+        val solveResult = NewSolveResultUi(
+            roomId = roomDetails.id,
+            solveNumber = activeSolve.solveNumber,
+            timeInMilliseconds = timeInMilliseconds,
+            penalty = penalty
+        )
+
+        resetTimerAndTypingStates()
+        if (currentState.timerMode == TimerMode.TIMER) {
+            getTimerRunnerState()
+        }
+
         _uiState.update {
             it.copy(
+                isSubmittingResult = true,
                 isWaitingForNewScramble = true,
-                timerState = Timer(),
-                typingState = Typing()
+                waitingStatus = WaitingStatus.WAITING_FOR_OTHERS,
+                isActionButtonsVisible = false
             )
         }
-    }
 
-    private fun joinRoom(roomName: String, onComplete: () -> Unit) =
         viewModelScope.launch(ioDispatcher) {
-            joinRoomUseCase.invoke(roomName, onComplete)
-        }
+            when (val submitResult = sendSolveResultUseCase(solveResult.mapToDomainModel())) {
+                is BaseResult.Success -> {
+                    _uiState.update { it.copy(isSubmittingResult = false) }
+                }
 
-    private fun leaveRoom(roomName: String) {
-        CoroutineScope(SupervisorJob() + ioDispatcher).launch {
-            leaveRoomUseCase.invoke(roomName)
-        }
-    }
-
-    private fun askForNewSolve(roomId: String) = viewModelScope.launch(ioDispatcher) {
-        askForNewSolveUseCase.invoke(roomId)
-    }
-
-    private fun getNewUsers() {
-        viewModelScope.launch(ioDispatcher) {
-            getNewUsersUseCase.invoke()
-                .collect { user ->
-                    val currentUsers = _uiState.value.users
-                    _uiState.update { uiState ->
-                        uiState.copy(
-                            users = if (user.username in currentUsers) {
-                                currentUsers
-                            } else {
-                                currentUsers + user.username
-                            }
+                is BaseResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isSubmittingResult = false,
+                            isWaitingForNewScramble = false,
+                            waitingStatus = WaitingStatus.NONE,
+                            errorMessage = submitResult.exception.toUserMessage("Failed to submit result")
                         )
                     }
                 }
+            }
         }
     }
 
-    private fun getLeftUsers() {
+    fun forceNewRound() {
+        val state = _uiState.value
+        if (!state.isCurrentUserAdmin || state.isForcingNewRound) return
+
+        val event = latestSession?.event ?: roomDetails.settings.event.mapToDomainModel()
+        _uiState.update { it.copy(isForcingNewRound = true) }
+
         viewModelScope.launch(ioDispatcher) {
-            getLeftUsersUseCase.invoke()
-                .collect { user ->
-                    val currentUsers = _uiState.value.users
-                    _uiState.update { uiState ->
-                        uiState.copy(users = currentUsers.filter { it != user.username })
+            when (val result = forceNewRoundUseCase(roomDetails.id, event)) {
+                is BaseResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isForcingNewRound = false,
+                            isManagementSheetOpen = false
+                        )
                     }
+                    launch { prewarmScrambleUseCase(event) }
                 }
-        }
-    }
 
-    private fun getFinishedSolves() {
-        viewModelScope.launch(ioDispatcher) {
-            getFinishedSolvesUseCase.invoke()
-                .collect { solve ->
-                    val finishedSolves = _uiState.value.solves
-                    _uiState.update { uiState ->
-                        uiState.copy(
-                            solves = finishedSolves + solve.mapToUiModel(),
-                            currentSolve = solve.mapToUiModel(),
-                            isWaitingForNewScramble = false
+                is BaseResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isForcingNewRound = false,
+                            errorMessage = result.exception.toUserMessage("Failed to start new round")
                         )
                     }
                 }
+            }
         }
     }
 
-    private fun getNewResults() {
+    fun removeUser(targetUid: String) {
+        if (!_uiState.value.isCurrentUserAdmin) return
+
         viewModelScope.launch(ioDispatcher) {
-            getNewResultsUseCase.invoke()
-                .collect { result ->
-                    _uiState.update { uiState ->
-                        uiState.copy(
-                            currentSolve = uiState.currentSolve?.copy(
-                                results = uiState.currentSolve.results + result.mapToUiModel()
-                            ),
-                            solves = uiState.solves.mapIndexed { index, solveUi ->
-                                if (index == uiState.solves.lastIndex) {
-                                    solveUi.copy(results = solveUi.results + result.mapToUiModel())
-                                } else {
-                                    solveUi
-                                }
-                            }
-                        )
+            when (val result = removeUserUseCase(roomDetails.id, targetUid)) {
+                is BaseResult.Success -> Unit
+                is BaseResult.Error -> {
+                    _uiState.update {
+                        it.copy(errorMessage = result.exception.toUserMessage("Failed to remove user"))
                     }
-
                 }
+            }
         }
     }
 
-    private var timerJob: Job? = null
+    fun transferAdminRights(targetUid: String) {
+        if (!_uiState.value.isCurrentUserAdmin) return
+
+        viewModelScope.launch(ioDispatcher) {
+            when (val result = transferAdminRightsUseCase(roomDetails.id, targetUid)) {
+                is BaseResult.Success -> {
+                    _uiState.update { it.copy(isManagementSheetOpen = false) }
+                }
+
+                is BaseResult.Error -> {
+                    _uiState.update {
+                        it.copy(errorMessage = result.exception.toUserMessage("Failed to transfer admin rights"))
+                    }
+                }
+            }
+        }
+    }
+
+    fun leaveRoom(onComplete: (() -> Unit)? = null) {
+        stopBackgroundLoops()
+        timerJob?.cancel()
+        timerRunner.stop()
+
+        if (hasLeftRoom.compareAndSet(false, true)) {
+            CoroutineScope(SupervisorJob() + ioDispatcher).launch {
+                runCatching { leaveRoomUseCase(roomDetails.id) }
+            }
+        }
+        onComplete?.invoke()
+    }
+
+    private fun stopBackgroundLoops() {
+        observeSessionJob?.cancel()
+        heartbeatJob?.cancel()
+        pruningJob?.cancel()
+        backgroundDisconnectJob?.cancel()
+    }
 
     fun startTimer() = timerRunner.start()
 
@@ -277,6 +699,7 @@ class RoomViewModel @AssistedInject constructor(
     fun resetTimer() = timerRunner.reset()
 
     private fun getTimerRunnerState() {
+        timerJob?.cancel()
         timerJob = viewModelScope.launch {
             combine(
                 timerRunner.timerStateFlow,
@@ -304,11 +727,10 @@ class RoomViewModel @AssistedInject constructor(
             filtered
         }
 
-        _uiState.update {
-            it.copy(
-                typingState = _uiState.value.typingState.copy(
-                    inputTimeText = trimmed,
-                    formattedTime = trimmed.formatStringTimeToStopwatchPattern()
+        _uiState.update { state ->
+            state.copy(
+                typingState = state.typingState.copy(
+                    inputTimeText = trimmed
                 )
             )
         }
@@ -326,7 +748,6 @@ class RoomViewModel @AssistedInject constructor(
         when (_uiState.value.timerMode) {
             TimerMode.TIMER -> {
                 val newTimerState = _uiState.value.timerState.setPenalty(newPenalty)
-
                 _uiState.update { state ->
                     state.copy(timerState = newTimerState)
                 }
@@ -334,7 +755,6 @@ class RoomViewModel @AssistedInject constructor(
 
             TimerMode.TYPING -> {
                 val newTypingState = _uiState.value.typingState.setPenalty(newPenalty)
-
                 _uiState.update { state ->
                     state.copy(typingState = newTypingState)
                 }
@@ -384,15 +804,49 @@ class RoomViewModel @AssistedInject constructor(
         }
     }
 
+    fun toggleManagementSheet(isShown: Boolean) {
+        if (isShown && !_uiState.value.isCurrentUserAdmin) return
+        _uiState.update { uiState ->
+            uiState.copy(isManagementSheetOpen = isShown)
+        }
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    private fun AppException.toUserMessage(fallback: String): String = when (this) {
+        is RoomException.RoomNotFoundException -> "Room no longer exists"
+        is RoomException.RoomFullException -> "Room is full"
+        is RoomException.NotRoomAdminException -> "Only the room administrator can perform this action"
+        is RoomException.UserNotInRoomException -> "User is not connected to this room"
+        is RoomException.RoundAlreadyAdvancedException -> "Round has already advanced"
+        is RoomException.UnauthorizedException -> "You must be signed in"
+        is CommonException.ConnectionException -> "No internet connection"
+        is CommonException.BackendException -> message ?: fallback
+        else -> fallback
+    }
+
+    private fun sortedSolves(): List<SolveUi> = synchronized(solvesByNumber) {
+        solvesByNumber.values.sortedBy { it.solveNumber }
+    }
+
     override fun onCleared() {
         super.onCleared()
-        timerJob?.cancel()
-        timerRunner.stop()
-        leaveRoom(roomName = roomDetails.name)
+        leaveRoom()
     }
 
     @AssistedFactory
     interface Factory {
         fun create(roomDetails: RoomDetailsUi): RoomViewModel
+    }
+
+    companion object {
+        const val HEARTBEAT_INTERVAL_MS = 20_000L
+        const val BACKGROUND_GRACE_PERIOD_MS = 75_000L
+        const val STALE_PRUNE_CHECK_INTERVAL_MS = 30_000L
+        const val STALE_PRUNE_COOLDOWN_MS = 15_000L
+        const val INITIAL_HISTORY_LIMIT = 100
+        const val HISTORY_PAGE_SIZE = 50
     }
 }
