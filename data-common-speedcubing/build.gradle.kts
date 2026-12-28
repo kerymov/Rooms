@@ -18,4 +18,10 @@ dependencies {
     implementation(project(":domain-common-speedcubing"))
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.javax.inject)
+
+    implementation(libs.tnoodle.scrambles)
+    implementation(libs.tnoodle.svglite)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

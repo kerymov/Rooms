@@ -1,11 +1,11 @@
 package com.kerymov.ui_common_speedcubing.mappers
 
 import com.kerymov.domain_common_speedcubing.models.*
-import com.kerymov.ui_common_speedcubing.models.ResultUi
-import com.kerymov.ui_common_speedcubing.models.SolveUi
 import com.kerymov.ui_common_speedcubing.models.EventUi
 import com.kerymov.ui_common_speedcubing.models.PenaltyUi
+import com.kerymov.ui_common_speedcubing.models.ResultUi
 import com.kerymov.ui_common_speedcubing.models.ScrambleUi
+import com.kerymov.ui_common_speedcubing.models.SolveUi
 
 fun EventUi.mapToDomainModel(): Event {
     return Event.entries.find { this.name == it.name } ?: Event.THREE_BY_THREE
@@ -41,31 +41,20 @@ fun SolveUi.mapToDomainModel(): Solve {
 fun ScrambleUi.mapToDomainModel(): Scramble {
     return Scramble(
         scramble = this.scramble,
-        image =  this.image?.mapToDomainModel()
-    )
-}
-
-fun ScrambleUi.Image.mapToDomainModel(): Scramble.Image {
-    return Scramble.Image(
-        faces = this.faces.map { Scramble.Face(it.colors) }
+        imageSvg = this.imageSvg
     )
 }
 
 fun Scramble.mapToUiModel(): ScrambleUi {
     return ScrambleUi(
         scramble = this.scramble,
-        image =  this.image?.mapToUiModel()
-    )
-}
-
-fun Scramble.Image.mapToUiModel(): ScrambleUi.Image {
-    return ScrambleUi.Image(
-        faces = this.faces.map { ScrambleUi.Face(it.colors) }
+        imageSvg = this.imageSvg
     )
 }
 
 fun Result.mapToUiModel(): ResultUi {
     return ResultUi(
+        userUid = this.userUid,
         userName = this.userName,
         time = this.time,
         penalty = this.penalty.mapToUiModel()
@@ -82,6 +71,7 @@ fun Penalty.mapToUiModel(): PenaltyUi {
 
 fun ResultUi.mapToDomainModel(): Result {
     return Result(
+        userUid = this.userUid,
         userName = this.userName,
         time = this.time,
         penalty = this.penalty.mapToDomainModel()

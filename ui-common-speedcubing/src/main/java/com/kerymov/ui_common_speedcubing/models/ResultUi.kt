@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class ResultUi(
+    val userUid: String = "",
     val userName: String,
     val time: Long,
     val penalty: PenaltyUi
