@@ -4,6 +4,7 @@ import app.cash.turbine.test
 import com.google.firebase.Timestamp
 import com.kerymov.data_room.dataSources.NotRoomAdminDataException
 import com.kerymov.data_room.dataSources.RemoteRoomDataSource
+import com.kerymov.data_room.dataSources.UserNotInRoomDataException
 import com.kerymov.data_room.models.ConnectedUserFirestoreDto
 import com.kerymov.data_room.models.LiveRoomFirestoreDto
 import com.kerymov.data_room.models.LiveRoomSettingsFirestoreDto
@@ -186,5 +187,52 @@ class RoomRepositoryImplTest {
 
         assertTrue(result is BaseResult.Success)
         assertEquals(listOf(48, 49), (result as BaseResult.Success).data.map { it.solveNumber })
+    }
+
+    @Test
+    fun `observeRoomSession emits SESSION_EXPIRED when connected user is pruned without being kicked`() = runTest {
+        val now = Timestamp(Date())
+        val roomFlow = MutableStateFlow<LiveRoomFirestoreDto?>(
+            LiveRoomFirestoreDto(
+                id = "room-1",
+                name = "Test",
+                administratorUid = "uid-admin",
+                connectedUsers = mapOf(
+                    "uid-admin" to ConnectedUserFirestoreDto("uid-admin", "Admin", now, now),
+                    "uid-1" to ConnectedUserFirestoreDto("uid-1", "Alice", now, now)
+                ),
+                currentSolveNumber = 0
+            )
+        )
+        val sessionFlow = MutableStateFlow<UserSessionFirestoreDto?>(
+            UserSessionFirestoreDto(uid = "uid-1", activeRoomId = "room-1")
+        )
+
+        every { remoteDataSource.observeRoom("room-1") } returns roomFlow
+        every { remoteDataSource.observeUserSession("uid-1") } returns sessionFlow
+
+        repository.observeRoomSession("room-1").test {
+            val first = (awaitItem() as BaseResult.Success).data
+            assertTrue(first is RoomSessionEvent.Active)
+
+            // User pruned (removed from connectedUsers, NOT present in kickedAt)
+            roomFlow.value = roomFlow.value!!.copy(
+                connectedUsers = mapOf("uid-admin" to ConnectedUserFirestoreDto("uid-admin", "Admin", now, now))
+            )
+
+            val second = (awaitItem() as BaseResult.Success).data
+            assertEquals(RoomSessionEvent.Disconnected(RoomDisconnectReason.SESSION_EXPIRED), second)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `sendHeartbeat maps UserNotInRoomDataException to UserNotInRoomException`() = runTest {
+        coEvery { remoteDataSource.sendHeartbeat("room-1", "uid-1") } throws UserNotInRoomDataException()
+
+        val result = repository.sendHeartbeat("room-1")
+
+        assertTrue(result is BaseResult.Error)
+        assertEquals(RoomException.UserNotInRoomException, (result as BaseResult.Error).exception)
     }
 }

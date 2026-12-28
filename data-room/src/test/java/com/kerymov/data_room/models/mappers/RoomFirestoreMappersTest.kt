@@ -144,4 +144,41 @@ class RoomFirestoreMappersTest {
         assertFalse(room.toDomainRoomSession(partialSolve, "<svg/>", "u1", nowMillis).areAllConnectedUsersFinishedCurrentSolve)
         assertTrue(room.toDomainRoomSession(fullSolve, "<svg/>", "u1", nowMillis).areAllConnectedUsersFinishedCurrentSolve)
     }
+
+    @Test
+    fun `filters out partial nameless ghost entries created by malformed heartbeats`() {
+        val validUser = ConnectedUserFirestoreDto(
+            uid = "u1",
+            username = "Alice",
+            joinedAt = Timestamp(Date(nowMillis - 30_000L)),
+            lastHeartbeatAt = Timestamp(Date(nowMillis - 5_000L))
+        )
+        // Partial map entry with only lastHeartbeatAt (empty uid & empty username)
+        val ghostEntry = ConnectedUserFirestoreDto(
+            uid = "",
+            username = "",
+            joinedAt = null,
+            lastHeartbeatAt = Timestamp(Date(nowMillis - 2_000L))
+        )
+        val room = LiveRoomFirestoreDto(
+            id = "room-1",
+            name = "Test Room",
+            administratorUid = "u-ghost",
+            connectedUsers = mapOf("u1" to validUser, "u-ghost" to ghostEntry),
+            participantNames = mapOf("u1" to "Alice", "u-ghost" to ""),
+            currentSolveNumber = 1
+        )
+
+        val session = room.toDomainRoomSession(
+            currentSolveDto = null,
+            currentSolveSvg = null,
+            currentUserUid = "u1",
+            nowMillis = nowMillis
+        )
+
+        assertEquals(listOf("u1"), session.connectedUsers.map { it.uid })
+        assertEquals(mapOf("u1" to "Alice"), session.allParticipantNames)
+        assertTrue(session.hasStaleUsers)
+        assertTrue(session.isAdminStaleOrAbsent)
+    }
 }

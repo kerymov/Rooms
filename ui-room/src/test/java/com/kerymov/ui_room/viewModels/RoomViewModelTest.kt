@@ -6,7 +6,9 @@ import com.kerymov.domain_common_speedcubing.models.Scramble
 import com.kerymov.domain_common_speedcubing.models.Solve
 import com.kerymov.domain_core.user.UserProvider
 import com.kerymov.domain_core.utils.BaseResult
+import com.kerymov.domain_room.exceptions.RoomException
 import com.kerymov.domain_room.models.NewSolveResult
+import com.kerymov.domain_room.models.RoomDisconnectReason
 import com.kerymov.domain_room.models.RoomParticipant
 import com.kerymov.domain_room.models.RoomSession
 import com.kerymov.domain_room.models.RoomSessionEvent
@@ -293,5 +295,138 @@ class RoomViewModelTest {
 
         assertTrue(exited)
         coVerify(exactly = 1) { leaveRoomUseCase("room-1") }
+    }
+
+    @Test
+    fun `autoDisconnectForInactivity blocks room with SESSION_EXPIRED and reconnect restores session`() = runTest {
+        val viewModel = createViewModel()
+
+        viewModel.autoDisconnectForInactivity()
+
+        assertEquals(RoomDisconnectReason.SESSION_EXPIRED, viewModel.uiState.value.disconnectReason)
+        assertFalse(viewModel.uiState.value.isCurrentUserAdmin)
+        coVerify(exactly = 1) { leaveRoomUseCase("room-1") }
+
+        viewModel.reconnect()
+
+        assertEquals(null, viewModel.uiState.value.disconnectReason)
+        assertFalse(viewModel.uiState.value.isReconnecting)
+        coVerify(exactly = 2) { joinRoomUseCase("room-1") }
+
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `resultsParticipants includes only currently connected valid participants and hides disconnected or nameless users`() = runTest {
+        val state = RoomUiState(
+            roomDetails = defaultRoomDetails,
+            connectedParticipants = listOf(
+                com.kerymov.ui_room.models.RoomParticipantUi("u1", "Alice", isAdmin = true),
+                com.kerymov.ui_room.models.RoomParticipantUi("u-ghost", "   ", isAdmin = false),
+                com.kerymov.ui_room.models.RoomParticipantUi("", "", isAdmin = false)
+            ),
+            allParticipantNames = mapOf("u1" to "Alice", "u2" to "DisconnectedBob", "u-ghost" to "")
+        )
+
+        assertEquals(listOf("u1" to "Alice"), state.resultsParticipants)
+    }
+
+    @Test
+    fun `advancing to a new round refreshes the finalized previous solve results`() = runTest {
+        val viewModel = createViewModel()
+        val partialRound1 = Solve(
+            solveNumber = 1,
+            scramble = Scramble("R U", "<svg/>"),
+            results = listOf(com.kerymov.domain_common_speedcubing.models.Result("uid-admin", "Admin", 10_000L, Penalty.NO_PENALTY))
+        )
+        val finalizedRound1 = Solve(
+            solveNumber = 1,
+            scramble = Scramble("R U", null),
+            results = listOf(
+                com.kerymov.domain_common_speedcubing.models.Result("uid-admin", "Admin", 10_000L, Penalty.NO_PENALTY),
+                com.kerymov.domain_common_speedcubing.models.Result("uid-2", "Bob", 12_000L, Penalty.NO_PENALTY)
+            )
+        )
+        val round2 = Solve(solveNumber = 2, scramble = Scramble("F D", "<svg/>"), results = emptyList())
+
+        val baseSession = RoomSession(
+            roomId = "room-1",
+            roomName = "Test Room",
+            event = Event.THREE_BY_THREE,
+            administratorUid = "uid-admin",
+            administratorName = "Admin",
+            currentSolveNumber = 1,
+            currentSolve = partialRound1,
+            isCurrentRoundReady = true,
+            acknowledgedUsersCount = 2,
+            requiredAckUsersCount = 2,
+            hasCurrentUserAcknowledged = true,
+            areAllConnectedUsersFinishedCurrentSolve = false,
+            hasStaleUsers = false,
+            isAdminStaleOrAbsent = false,
+            connectedUsers = listOf(
+                RoomParticipant("uid-admin", "Admin", isAdmin = true),
+                RoomParticipant("uid-2", "Bob", isAdmin = false)
+            ),
+            allParticipantNames = mapOf("uid-admin" to "Admin", "uid-2" to "Bob"),
+            usersLimit = 10
+        )
+
+        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Active(baseSession)))
+
+        coEvery { fetchSolvesHistoryUseCase("room-1", beforeSolveNumber = 2, limit = 2) } returns
+            BaseResult.Success(listOf(finalizedRound1))
+
+        sessionFlow.emit(
+            BaseResult.Success(
+                RoomSessionEvent.Active(baseSession.copy(currentSolveNumber = 2, currentSolve = round2))
+            )
+        )
+
+        val storedRound1 = viewModel.uiState.value.solves.first { it.solveNumber == 1 }
+        assertEquals(2, storedRound1.results.size)
+        assertEquals(listOf("uid-admin", "uid-2"), storedRound1.results.map { it.userUid })
+
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `submitSolveResult transitions to SESSION_EXPIRED when server reports UserNotInRoomException`() = runTest {
+        val viewModel = createViewModel()
+        val solve1 = Solve(1, Scramble("R U R' U'", "<svg/>"), emptyList())
+        sessionFlow.emit(
+            BaseResult.Success(
+                RoomSessionEvent.Active(
+                    RoomSession(
+                        roomId = "room-1",
+                        roomName = "Test Room",
+                        event = Event.THREE_BY_THREE,
+                        administratorUid = "uid-admin",
+                        administratorName = "Admin",
+                        currentSolveNumber = 1,
+                        currentSolve = solve1,
+                        isCurrentRoundReady = true,
+                        acknowledgedUsersCount = 1,
+                        requiredAckUsersCount = 1,
+                        hasCurrentUserAcknowledged = true,
+                        areAllConnectedUsersFinishedCurrentSolve = false,
+                        hasStaleUsers = false,
+                        isAdminStaleOrAbsent = false,
+                        connectedUsers = listOf(RoomParticipant("uid-admin", "Admin", isAdmin = true)),
+                        allParticipantNames = mapOf("uid-admin" to "Admin"),
+                        usersLimit = 10
+                    )
+                )
+            )
+        )
+
+        viewModel.toggleTimerMode(TimerMode.TYPING)
+        viewModel.updateTypingInputTimeText("950")
+        coEvery { sendSolveResultUseCase(any()) } returns BaseResult.Error(RoomException.UserNotInRoomException)
+
+        viewModel.sendSolveResult()
+
+        assertEquals(RoomDisconnectReason.SESSION_EXPIRED, viewModel.uiState.value.disconnectReason)
+        viewModel.leaveRoom()
     }
 }
