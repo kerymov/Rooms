@@ -1,5 +1,6 @@
 package com.kerymov.data_rooms.models.mappers
 
+import com.kerymov.data_rooms.models.ConnectedUserPresenceDto
 import com.kerymov.data_rooms.models.RoomFirestoreDto
 import com.kerymov.data_rooms.models.RoomSettingsFirestoreDto
 import com.kerymov.domain_common_speedcubing.models.Event
@@ -7,32 +8,54 @@ import com.kerymov.domain_rooms.models.Room
 import com.kerymov.domain_rooms.models.RoomDetails
 import com.kerymov.domain_rooms.models.RoomSettings
 
-fun RoomFirestoreDto.toDomainRoom(): Room {
+private const val STALE_USER_THRESHOLD_MS = 90_000L
+
+fun RoomFirestoreDto.toDomainRoom(nowMillis: Long = System.currentTimeMillis()): Room {
+    val activeCount = if (this.connectedUsers.isNotEmpty()) {
+        this.connectedUsers.values.count { it.isActive(nowMillis) }
+    } else {
+        this.connectedUsersCount
+    }
+
     return Room(
         id = this.id,
         name = this.name,
         event = parseEvent(this.settings.event),
         administratorUid = this.administratorUid,
         administratorName = this.administratorName,
-        connectedUsersCount = this.connectedUsersCount,
+        connectedUsersCount = activeCount,
         maxUsersCount = this.settings.usersLimit,
         isOpen = this.isOpen,
         createdAt = this.createdAt?.toDate()?.time
     )
 }
 
-fun RoomFirestoreDto.toDomainRoomDetails(): RoomDetails {
+fun RoomFirestoreDto.toDomainRoomDetails(nowMillis: Long = System.currentTimeMillis()): RoomDetails {
+    val activeUserNames = if (this.connectedUsers.isNotEmpty()) {
+        this.connectedUsers.values
+            .filter { it.isActive(nowMillis) }
+            .sortedBy { it.joinedAt?.toDate()?.time ?: Long.MAX_VALUE }
+            .map { it.username }
+    } else {
+        this.connectedUserNames
+    }
+
     return RoomDetails(
         id = this.id,
         name = this.name,
         administratorUid = this.administratorUid,
         administratorName = this.administratorName.orEmpty(),
         cachedScrambles = emptyList(),
-        connectedUserNames = this.connectedUserNames,
-        wasOnceConnectedUserNames = emptyList(),
+        connectedUserNames = activeUserNames,
+        wasOnceConnectedUserNames = this.participantNames.values.toList(),
         solves = emptyList(),
         settings = this.settings.toDomainModel()
     )
+}
+
+private fun ConnectedUserPresenceDto.isActive(nowMillis: Long): Boolean {
+    val lastHeartbeatMillis = this.lastHeartbeatAt?.toDate()?.time ?: return true
+    return (nowMillis - lastHeartbeatMillis) <= STALE_USER_THRESHOLD_MS
 }
 
 fun RoomSettings.toFirestoreDto(): RoomSettingsFirestoreDto {
