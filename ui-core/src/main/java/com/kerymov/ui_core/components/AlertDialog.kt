@@ -6,6 +6,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.window.DialogProperties
 
 data class CustomAlertDialogColors(
     val containerColor: Color,
@@ -41,7 +42,9 @@ fun CustomAlertDialog(
     confirmButtonText: String,
     dismissButtonText: String,
     message: String? = null,
-    colors: CustomAlertDialogColors = CustomAlertDialogDefaults.alertColors()
+    colors: CustomAlertDialogColors = CustomAlertDialogDefaults.alertColors(),
+    confirmEnabled: Boolean = true,
+    properties: DialogProperties = DialogProperties()
 ) = AlertDialog(
     title = {
         Text(
@@ -61,11 +64,14 @@ fun CustomAlertDialog(
     },
     onDismissRequest = onDismiss,
     confirmButton = {
-        TextButton(onClick = onConfirm) {
+        TextButton(
+            onClick = onConfirm,
+            enabled = confirmEnabled
+        ) {
             Text(
                 text = confirmButtonText,
                 style = MaterialTheme.typography.titleMedium,
-                color = colors.confirmButtonColor
+                color = if (confirmEnabled) colors.confirmButtonColor else colors.confirmButtonColor.copy(alpha = 0.4f)
             )
         }
     },
@@ -82,5 +88,6 @@ fun CustomAlertDialog(
     } else {
         null
     },
-    containerColor = colors.containerColor
+    containerColor = colors.containerColor,
+    properties = properties
 )

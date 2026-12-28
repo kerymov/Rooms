@@ -161,6 +161,7 @@ data class RoomUiState(
     val isManagementSheetOpen: Boolean = false,
     val isForcingNewRound: Boolean = false,
     val isSubmittingResult: Boolean = false,
+    val isReconnecting: Boolean = false,
     val hasMoreHistory: Boolean = false,
     val isLoadingHistory: Boolean = false,
     val connectedParticipants: List<RoomParticipantUi> = emptyList(),
@@ -170,26 +171,15 @@ data class RoomUiState(
     val errorMessage: String? = null
 ) {
     val isCurrentUserAdmin: Boolean
-        get() = currentUserUid.isNotBlank() && currentUserUid == administratorUid
+        get() = disconnectReason == null && currentUserUid.isNotBlank() && currentUserUid == administratorUid
 
     val users: List<String>
         get() = connectedParticipants.map { it.username }
 
     val resultsParticipants: List<Pair<String, String>>
-        get() {
-            val ordered = LinkedHashMap<String, String>()
-            connectedParticipants.forEach { ordered[it.uid] = it.username }
-            allParticipantNames.forEach { (uid, name) ->
-                if (name.isNotBlank()) ordered.putIfAbsent(uid, name)
-            }
-            solves.forEach { solve ->
-                solve.results.forEach { result ->
-                    val key = result.userUid.ifBlank { result.userName }
-                    if (result.userName.isNotBlank()) ordered.putIfAbsent(key, result.userName)
-                }
-            }
-            return ordered.entries.map { it.key to it.value }
-        }
+        get() = connectedParticipants
+            .filter { it.uid.isNotBlank() && it.username.isNotBlank() }
+            .map { it.uid to it.username.trim() }
 }
 
 @HiltViewModel(assistedFactory = RoomViewModel.Factory::class)
@@ -216,7 +206,8 @@ class RoomViewModel @AssistedInject constructor(
     private val _uiState = MutableStateFlow(RoomUiState(roomDetails))
     val uiState: StateFlow<RoomUiState> = _uiState.asStateFlow()
 
-    private val hasLeftRoom = AtomicBoolean(false)
+    private val hasExitedRoom = AtomicBoolean(false)
+    private val isConnectedToRoom = AtomicBoolean(false)
     private val solvesByNumber = LinkedHashMap<Int, SolveUi>()
     private val acknowledgedSolveNumbers = mutableSetOf<Int>()
 
@@ -259,6 +250,7 @@ class RoomViewModel @AssistedInject constructor(
 
             when (val joinResult = joinRoomUseCase(roomDetails.id)) {
                 is BaseResult.Success -> {
+                    isConnectedToRoom.set(true)
                     loadInitialHistory()
                     startObservingRoomSession()
                     startHeartbeatLoop()
@@ -274,6 +266,48 @@ class RoomViewModel @AssistedInject constructor(
         }
     }
 
+    fun reconnect() {
+        if (hasExitedRoom.get() || _uiState.value.isReconnecting) return
+
+        _uiState.update { it.copy(isReconnecting = true, errorMessage = null) }
+        viewModelScope.launch(ioDispatcher) {
+            val uid = userProvider.userUid.firstOrNull().orEmpty()
+            when (val joinResult = joinRoomUseCase(roomDetails.id)) {
+                is BaseResult.Success -> {
+                    lastSeenSolveNumber = 0
+                    publishingForExpectedSolveNumber = null
+                    acknowledgedSolveNumbers.clear()
+                    isConnectedToRoom.set(true)
+                    _uiState.update { state ->
+                        state.copy(
+                            currentUserUid = uid.ifBlank { state.currentUserUid },
+                            disconnectReason = null,
+                            isReconnecting = false,
+                            errorMessage = null
+                        )
+                    }
+                    resetTimerAndTypingStates()
+                    if (_uiState.value.timerMode == TimerMode.TIMER) {
+                        getTimerRunnerState()
+                    }
+                    loadInitialHistory()
+                    startObservingRoomSession()
+                    startHeartbeatLoop()
+                    startStaleUserPruningLoop()
+                }
+
+                is BaseResult.Error -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            isReconnecting = false,
+                            errorMessage = joinResult.exception.toUserMessage("Failed to reconnect")
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private fun loadInitialHistory() {
         viewModelScope.launch(ioDispatcher) {
             when (val result = fetchSolvesHistoryUseCase(roomDetails.id, beforeSolveNumber = null, limit = INITIAL_HISTORY_LIMIT)) {
@@ -282,7 +316,6 @@ class RoomViewModel @AssistedInject constructor(
                     synchronized(solvesByNumber) {
                         fetched.forEach { solve ->
                             val existing = solvesByNumber[solve.solveNumber]
-                            // Preserve SVG if live listener already rendered it for current solve
                             solvesByNumber[solve.solveNumber] = if (existing?.scramble?.imageSvg != null && solve.scramble.imageSvg == null) {
                                 solve.copy(scramble = solve.scramble.copy(imageSvg = existing.scramble.imageSvg))
                             } else {
@@ -299,9 +332,7 @@ class RoomViewModel @AssistedInject constructor(
                     }
                 }
 
-                is BaseResult.Error -> {
-                    // Non-fatal: live session continues even if history fetch fails
-                }
+                is BaseResult.Error -> Unit
             }
         }
     }
@@ -380,6 +411,8 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     private fun handleActiveSession(session: RoomSession) {
+        if (!isConnectedToRoom.get() || _uiState.value.disconnectReason != null) return
+
         latestSession = session
         val currentUid = _uiState.value.currentUserUid
         val isAdmin = currentUid.isNotBlank() && currentUid == session.administratorUid
@@ -391,6 +424,7 @@ class RoomViewModel @AssistedInject constructor(
             }
         }
 
+        val previousSolveNumber = lastSeenSolveNumber
         val isNewRound = session.currentSolveNumber > 0 && session.currentSolveNumber != lastSeenSolveNumber
         if (isNewRound) {
             lastSeenSolveNumber = session.currentSolveNumber
@@ -399,9 +433,13 @@ class RoomViewModel @AssistedInject constructor(
             if (_uiState.value.timerMode == TimerMode.TIMER) {
                 getTimerRunnerState()
             }
+            // Fetch the finalized previous round so flatMapLatest switching to solves/{N+1}
+            // never drops the last participant's submitted result from round N.
+            if (previousSolveNumber > 0) {
+                refreshFinalizedPreviousSolve(currentSolveNumber = session.currentSolveNumber)
+            }
         }
 
-        // Acknowledge scramble receipt once the scramble + local SVG are ready
         if (currentSolveUi != null && !session.hasCurrentUserAcknowledged) {
             val solveNum = currentSolveUi.solveNumber
             if (acknowledgedSolveNumbers.add(solveNum)) {
@@ -414,7 +452,6 @@ class RoomViewModel @AssistedInject constructor(
             }
         }
 
-        // Admin-only scramble generation & round publication
         if (isAdmin) {
             val shouldPublishNextRound = session.currentSolveNumber == 0 ||
                 session.areAllConnectedUsersFinishedCurrentSolve
@@ -423,7 +460,7 @@ class RoomViewModel @AssistedInject constructor(
                 val expectedSolveNumber = session.currentSolveNumber
                 publishingForExpectedSolveNumber = expectedSolveNumber
                 viewModelScope.launch(ioDispatcher) {
-                    when (val publishResult = publishNextRoundUseCase(roomDetails.id, expectedSolveNumber, session.event)) {
+                    when (publishNextRoundUseCase(roomDetails.id, expectedSolveNumber, session.event)) {
                         is BaseResult.Success -> {
                             launch { prewarmScrambleUseCase(session.event) }
                         }
@@ -453,6 +490,10 @@ class RoomViewModel @AssistedInject constructor(
             else -> WaitingStatus.NONE
         }
 
+        val validParticipants = session.connectedUsers
+            .filter { it.uid.isNotBlank() && it.username.isNotBlank() }
+            .map { it.mapToUiModel() }
+
         _uiState.update { state ->
             state.copy(
                 administratorUid = session.administratorUid,
@@ -463,8 +504,8 @@ class RoomViewModel @AssistedInject constructor(
                 requiredAckUsersCount = session.requiredAckUsersCount,
                 isWaitingForNewScramble = waitingStatus != WaitingStatus.NONE,
                 waitingStatus = waitingStatus,
-                connectedParticipants = session.connectedUsers.map { it.mapToUiModel() },
-                allParticipantNames = session.allParticipantNames,
+                connectedParticipants = validParticipants,
+                allParticipantNames = session.allParticipantNames.filter { (k, v) -> k.isNotBlank() && v.isNotBlank() },
                 solves = sortedSolves(),
                 isManagementSheetOpen = state.isManagementSheetOpen && isAdmin,
                 isActionButtonsVisible = if (isNewRound) false else state.isActionButtonsVisible,
@@ -474,16 +515,22 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     private fun handleDisconnected(reason: RoomDisconnectReason) {
-        if (hasLeftRoom.get()) return
+        if (hasExitedRoom.get()) return
 
+        isConnectedToRoom.set(false)
         stopBackgroundLoops()
         timerJob?.cancel()
         timerRunner.stop()
         _uiState.update { state ->
             state.copy(
                 disconnectReason = reason,
+                isReconnecting = false,
                 isManagementSheetOpen = false,
-                isExitConfirmationDialogShown = false
+                isResultsSheetOpen = false,
+                isExitConfirmationDialogShown = false,
+                isActionButtonsVisible = false,
+                typingState = state.typingState.toggleEditing(false),
+                errorMessage = null
             )
         }
     }
@@ -491,10 +538,23 @@ class RoomViewModel @AssistedInject constructor(
     private fun startHeartbeatLoop() {
         heartbeatJob?.cancel()
         heartbeatJob = viewModelScope.launch(ioDispatcher) {
-            while (isActive && !hasLeftRoom.get()) {
+            while (isActive && isConnectedToRoom.get() && !hasExitedRoom.get()) {
                 delay(HEARTBEAT_INTERVAL_MS)
-                if (!hasLeftRoom.get()) {
-                    sendHeartbeatUseCase(roomDetails.id)
+                if (isConnectedToRoom.get() && !hasExitedRoom.get()) {
+                    sendHeartbeatAndHandleResult()
+                }
+            }
+        }
+    }
+
+    private suspend fun sendHeartbeatAndHandleResult() {
+        when (val result = sendHeartbeatUseCase(roomDetails.id)) {
+            is BaseResult.Success -> Unit
+            is BaseResult.Error -> {
+                when (result.exception) {
+                    RoomException.UserNotInRoomException -> handleDisconnected(RoomDisconnectReason.SESSION_EXPIRED)
+                    RoomException.RoomNotFoundException -> handleDisconnected(RoomDisconnectReason.ROOM_DELETED)
+                    else -> Unit
                 }
             }
         }
@@ -503,7 +563,7 @@ class RoomViewModel @AssistedInject constructor(
     private fun startStaleUserPruningLoop() {
         pruningJob?.cancel()
         pruningJob = viewModelScope.launch(ioDispatcher) {
-            while (isActive && !hasLeftRoom.get()) {
+            while (isActive && isConnectedToRoom.get() && !hasExitedRoom.get()) {
                 delay(STALE_PRUNE_CHECK_INTERVAL_MS)
                 tryPruneStaleUsersIfResponsible()
             }
@@ -511,6 +571,8 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     internal suspend fun tryPruneStaleUsersIfResponsible(nowMillis: Long = System.currentTimeMillis()) {
+        if (!isConnectedToRoom.get() || _uiState.value.disconnectReason != null) return
+
         val session = latestSession ?: return
         if (!session.hasStaleUsers && !session.isAdminStaleOrAbsent) return
         if (nowMillis - lastPruneAttemptMillis < STALE_PRUNE_COOLDOWN_MS) return
@@ -519,10 +581,8 @@ class RoomViewModel @AssistedInject constructor(
         if (currentUid.isBlank()) return
 
         val isResponsible = if (!session.isAdminStaleOrAbsent) {
-            // Primary owner: only the active admin prunes stale users
             currentUid == session.administratorUid
         } else {
-            // Fallback owner: only lexicographically lowest active UID prunes when admin is stale/absent
             val lowestActiveUid = session.connectedUsers.minOfOrNull { it.uid }
             currentUid == lowestActiveUid
         }
@@ -534,13 +594,24 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     fun onAppBackgrounded() {
-        if (hasLeftRoom.get()) return
+        if (hasExitedRoom.get() || !isConnectedToRoom.get()) return
         heartbeatJob?.cancel()
         backgroundDisconnectJob?.cancel()
         backgroundDisconnectJob = viewModelScope.launch(ioDispatcher) {
             delay(BACKGROUND_GRACE_PERIOD_MS)
-            if (!hasLeftRoom.get()) {
-                leaveRoom()
+            autoDisconnectForInactivity()
+        }
+    }
+
+    internal fun autoDisconnectForInactivity() {
+        if (hasExitedRoom.get()) return
+
+        val wasConnected = isConnectedToRoom.compareAndSet(true, false)
+        handleDisconnected(RoomDisconnectReason.SESSION_EXPIRED)
+
+        if (wasConnected) {
+            CoroutineScope(SupervisorJob() + ioDispatcher).launch {
+                runCatching { leaveRoomUseCase(roomDetails.id) }
             }
         }
     }
@@ -548,10 +619,10 @@ class RoomViewModel @AssistedInject constructor(
     fun onAppForegrounded() {
         backgroundDisconnectJob?.cancel()
         backgroundDisconnectJob = null
-        if (hasLeftRoom.get()) return
+        if (hasExitedRoom.get() || !isConnectedToRoom.get() || _uiState.value.disconnectReason != null) return
 
         viewModelScope.launch(ioDispatcher) {
-            sendHeartbeatUseCase(roomDetails.id)
+            sendHeartbeatAndHandleResult()
         }
         startHeartbeatLoop()
     }
@@ -559,9 +630,9 @@ class RoomViewModel @AssistedInject constructor(
     fun sendSolveResult() {
         val currentState = _uiState.value
         val activeSolve = currentState.currentSolve ?: return
+        if (currentState.disconnectReason != null || !isConnectedToRoom.get()) return
         if (currentState.isSubmittingResult || currentState.isWaitingForNewScramble) return
 
-        // Capture time & penalty synchronously BEFORE resetting timer/typing state
         val (timeInMilliseconds, penalty) = when (currentState.timerMode) {
             TimerMode.TIMER -> currentState.timerState.timeInMilliseconds to currentState.timerState.penalty
             TimerMode.TYPING -> currentState.typingState.timeInMilliseconds to currentState.typingState.penalty
@@ -595,13 +666,27 @@ class RoomViewModel @AssistedInject constructor(
                 }
 
                 is BaseResult.Error -> {
-                    _uiState.update {
-                        it.copy(
-                            isSubmittingResult = false,
-                            isWaitingForNewScramble = false,
-                            waitingStatus = WaitingStatus.NONE,
-                            errorMessage = submitResult.exception.toUserMessage("Failed to submit result")
-                        )
+                    when (submitResult.exception) {
+                        RoomException.UserNotInRoomException -> {
+                            _uiState.update { it.copy(isSubmittingResult = false) }
+                            handleDisconnected(RoomDisconnectReason.SESSION_EXPIRED)
+                        }
+
+                        RoomException.RoomNotFoundException -> {
+                            _uiState.update { it.copy(isSubmittingResult = false) }
+                            handleDisconnected(RoomDisconnectReason.ROOM_DELETED)
+                        }
+
+                        else -> {
+                            _uiState.update {
+                                it.copy(
+                                    isSubmittingResult = false,
+                                    isWaitingForNewScramble = false,
+                                    waitingStatus = WaitingStatus.NONE,
+                                    errorMessage = submitResult.exception.toUserMessage("Failed to submit result")
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -646,8 +731,12 @@ class RoomViewModel @AssistedInject constructor(
             when (val result = removeUserUseCase(roomDetails.id, targetUid)) {
                 is BaseResult.Success -> Unit
                 is BaseResult.Error -> {
-                    _uiState.update {
-                        it.copy(errorMessage = result.exception.toUserMessage("Failed to remove user"))
+                    if (result.exception == RoomException.UserNotInRoomException) {
+                        _uiState.update { it.copy(errorMessage = "User is no longer in the room") }
+                    } else {
+                        _uiState.update {
+                            it.copy(errorMessage = result.exception.toUserMessage("Failed to remove user"))
+                        }
                     }
                 }
             }
@@ -664,8 +753,15 @@ class RoomViewModel @AssistedInject constructor(
                 }
 
                 is BaseResult.Error -> {
-                    _uiState.update {
-                        it.copy(errorMessage = result.exception.toUserMessage("Failed to transfer admin rights"))
+                    if (result.exception == RoomException.UserNotInRoomException) {
+                        // Either caller was disconnected or target already left; heartbeat/observer will reconcile caller
+                        _uiState.update {
+                            it.copy(errorMessage = "Selected participant is no longer active in the room")
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(errorMessage = result.exception.toUserMessage("Failed to transfer admin rights"))
+                        }
                     }
                 }
             }
@@ -677,7 +773,8 @@ class RoomViewModel @AssistedInject constructor(
         timerJob?.cancel()
         timerRunner.stop()
 
-        if (hasLeftRoom.compareAndSet(false, true)) {
+        hasExitedRoom.set(true)
+        if (isConnectedToRoom.compareAndSet(true, false)) {
             CoroutineScope(SupervisorJob() + ioDispatcher).launch {
                 runCatching { leaveRoomUseCase(roomDetails.id) }
             }
@@ -692,7 +789,10 @@ class RoomViewModel @AssistedInject constructor(
         backgroundDisconnectJob?.cancel()
     }
 
-    fun startTimer() = timerRunner.start()
+    fun startTimer() {
+        if (_uiState.value.disconnectReason != null) return
+        timerRunner.start()
+    }
 
     fun stopTimer() = timerRunner.stop()
 
@@ -720,6 +820,7 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     fun updateTypingInputTimeText(value: String) {
+        if (_uiState.value.disconnectReason != null) return
         val filtered = value.filter { it.isDigit() }
         val trimmed = if (filtered.length >= MAX_TIME_LENGTH) {
             filtered.substring(0..<MAX_TIME_LENGTH)
@@ -737,6 +838,7 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     fun toggleTypingEditingMode(isEditing: Boolean) {
+        if (isEditing && _uiState.value.disconnectReason != null) return
         _uiState.update {
             it.copy(
                 typingState = it.typingState.toggleEditing(isEditing)
@@ -745,6 +847,7 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     fun updatePenalty(newPenalty: PenaltyUi) {
+        if (_uiState.value.disconnectReason != null) return
         when (_uiState.value.timerMode) {
             TimerMode.TIMER -> {
                 val newTimerState = _uiState.value.timerState.setPenalty(newPenalty)
@@ -763,6 +866,7 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     fun toggleTimerMode(mode: TimerMode) {
+        if (_uiState.value.disconnectReason != null) return
         _uiState.update { state ->
             state.copy(timerMode = mode)
         }
@@ -788,7 +892,7 @@ class RoomViewModel @AssistedInject constructor(
 
     fun toggleActionButtonsVisibility(isVisible: Boolean) {
         _uiState.update { uiState ->
-            uiState.copy(isActionButtonsVisible = isVisible)
+            uiState.copy(isActionButtonsVisible = isVisible && uiState.disconnectReason == null)
         }
     }
 
@@ -798,9 +902,44 @@ class RoomViewModel @AssistedInject constructor(
         }
     }
 
+    private fun refreshFinalizedPreviousSolve(currentSolveNumber: Int) {
+        viewModelScope.launch(ioDispatcher) {
+            when (
+                val result = fetchSolvesHistoryUseCase(
+                    roomId = roomDetails.id,
+                    beforeSolveNumber = currentSolveNumber,
+                    limit = 2
+                )
+            ) {
+                is BaseResult.Success -> {
+                    val fetched = result.data.map { it.mapToUiModel() }
+                    if (fetched.isNotEmpty()) {
+                        synchronized(solvesByNumber) {
+                            fetched.forEach { solve ->
+                                val existing = solvesByNumber[solve.solveNumber]
+                                solvesByNumber[solve.solveNumber] = if (existing?.scramble?.imageSvg != null && solve.scramble.imageSvg == null) {
+                                    solve.copy(scramble = solve.scramble.copy(imageSvg = existing.scramble.imageSvg))
+                                } else {
+                                    solve
+                                }
+                            }
+                        }
+                        _uiState.update { state -> state.copy(solves = sortedSolves()) }
+                    }
+                }
+
+                is BaseResult.Error -> Unit
+            }
+        }
+    }
+
     fun toggleResultsSheet(isShown: Boolean) {
+        if (isShown && _uiState.value.disconnectReason != null) return
         _uiState.update { uiState ->
             uiState.copy(isResultsSheetOpen = isShown)
+        }
+        if (isShown) {
+            loadInitialHistory()
         }
     }
 

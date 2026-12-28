@@ -25,9 +25,14 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
@@ -42,9 +47,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ExitToApp
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.ManageAccounts
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Timeline
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -79,6 +86,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
@@ -92,6 +100,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import androidx.constraintlayout.compose.ConstraintLayout
 import androidx.constraintlayout.compose.Dimension
 import androidx.lifecycle.Lifecycle
@@ -148,9 +157,22 @@ fun RoomScreen(
 ) {
     val roomUiState = roomViewModel.uiState.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
+    val view = LocalView.current
 
     val resultsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val managementSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    val isConnectedToRoom by remember {
+        derivedStateOf { roomUiState.value.disconnectReason == null }
+    }
+
+    DisposableEffect(view, isConnectedToRoom) {
+        val previousKeepScreenOn = view.keepScreenOn
+        view.keepScreenOn = isConnectedToRoom
+        onDispose {
+            view.keepScreenOn = previousKeepScreenOn
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -167,10 +189,18 @@ fun RoomScreen(
     }
 
     BackHandler {
-        if (roomUiState.value.disconnectReason != null) {
-            roomViewModel.leaveRoom(onExit)
-        } else {
-            roomViewModel.toggleExitConfirmationDialog(true)
+        when {
+            roomUiState.value.disconnectReason != null -> {
+                if (roomUiState.value.disconnectReason != RoomDisconnectReason.SESSION_EXPIRED) {
+                    roomViewModel.leaveRoom(onExit)
+                }
+            }
+            roomUiState.value.typingState.isInEditingMode -> {
+                roomViewModel.toggleTypingEditingMode(false)
+            }
+            else -> {
+                roomViewModel.toggleExitConfirmationDialog(true)
+            }
         }
     }
 
@@ -190,24 +220,60 @@ fun RoomScreen(
         derivedStateOf { roomUiState.value.disconnectReason }
     }
 
-    disconnectReason?.let { reason ->
-        val (title, message) = when (reason) {
-            RoomDisconnectReason.KICKED_BY_ADMIN ->
-                "Removed from room" to "You have been removed from the room by the administrator."
-            RoomDisconnectReason.ROOM_DELETED ->
-                "Room closed" to "This room has been deleted."
-            RoomDisconnectReason.CONNECTED_ELSEWHERE ->
-                "Disconnected" to "You connected to another room from another session."
-        }
+    val isReconnecting by remember {
+        derivedStateOf { roomUiState.value.isReconnecting }
+    }
 
-        CustomAlertDialog(
-            title = title,
-            message = message,
-            onDismiss = { roomViewModel.leaveRoom(onExit) },
-            onConfirm = { roomViewModel.leaveRoom(onExit) },
-            dismissButtonText = "",
-            confirmButtonText = "OK"
+    val blockingDialogProperties = remember {
+        DialogProperties(
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false
         )
+    }
+
+    disconnectReason?.let { reason ->
+        when (reason) {
+            RoomDisconnectReason.SESSION_EXPIRED -> {
+                CustomAlertDialog(
+                    title = "Disconnected",
+                    message = "You were automatically disconnected from the room due to inactivity. Reconnect to continue solving.",
+                    onDismiss = { roomViewModel.leaveRoom(onExit) },
+                    onConfirm = { roomViewModel.reconnect() },
+                    dismissButtonText = "Leave",
+                    confirmButtonText = if (isReconnecting) "Reconnecting..." else "Reconnect",
+                    confirmEnabled = !isReconnecting,
+                    colors = CustomAlertDialogDefaults.alertColors(
+                        confirmButtonColor = MaterialTheme.colorScheme.primary,
+                        dismissButtonColor = MaterialTheme.colorScheme.error
+                    ),
+                    properties = blockingDialogProperties
+                )
+            }
+
+            RoomDisconnectReason.KICKED_BY_ADMIN,
+            RoomDisconnectReason.ROOM_DELETED,
+            RoomDisconnectReason.CONNECTED_ELSEWHERE -> {
+                val (title, message) = when (reason) {
+                    RoomDisconnectReason.KICKED_BY_ADMIN ->
+                        "Removed from room" to "You have been removed from the room by the administrator."
+                    RoomDisconnectReason.ROOM_DELETED ->
+                        "Room closed" to "This room has been deleted."
+                    RoomDisconnectReason.CONNECTED_ELSEWHERE ->
+                        "Disconnected" to "You connected to another room from another session."
+                    RoomDisconnectReason.SESSION_EXPIRED -> "" to ""
+                }
+
+                CustomAlertDialog(
+                    title = title,
+                    message = message,
+                    onDismiss = { /* blocking dialog: user must tap OK */ },
+                    onConfirm = { roomViewModel.leaveRoom(onExit) },
+                    dismissButtonText = "",
+                    confirmButtonText = "OK",
+                    properties = blockingDialogProperties
+                )
+            }
+        }
     }
 
     if (isExitConfirmationDialogShown && disconnectReason == null) {
@@ -227,7 +293,7 @@ fun RoomScreen(
         )
     }
 
-    if (isResultsSheetOpen) {
+    if (isResultsSheetOpen && disconnectReason == null) {
         RoomResultsBottomSheet(
             sheetState = resultsSheetState,
             onDismissRequest = {
@@ -242,7 +308,7 @@ fun RoomScreen(
         )
     }
 
-    if (isManagementSheetOpen && roomUiState.value.isCurrentUserAdmin) {
+    if (isManagementSheetOpen && roomUiState.value.isCurrentUserAdmin && disconnectReason == null) {
         RoomManagementBottomSheet(
             sheetState = managementSheetState,
             roomName = roomUiState.value.roomDetails.name,
@@ -305,7 +371,7 @@ fun RoomScreen(
         Box(
             modifier = modifier
                 .padding(contentPadding)
-                .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
                 .fillMaxSize()
         ) {
             Content(
@@ -372,7 +438,9 @@ private fun Content(
     }
     val isTimerEnabled by remember {
         derivedStateOf {
-            !state.value.isWaitingForNewScramble && state.value.timerState.runnerState != TimerRunnerState.STOPPED
+            state.value.disconnectReason == null &&
+                !state.value.isWaitingForNewScramble &&
+                state.value.timerState.runnerState != TimerRunnerState.STOPPED
         }
     }
     val isTimerActive by remember {
@@ -388,6 +456,9 @@ private fun Content(
 
     val typingState = remember {
         derivedStateOf { state.value.typingState }
+    }
+    val isTypingEditing by remember {
+        derivedStateOf { timerMode == TimerMode.TYPING && typingState.value.isInEditingMode }
     }
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
@@ -462,9 +533,11 @@ private fun Content(
             state.value.typingState.isInEditingMode,
             state.value.typingState.inputTimeText,
             state.value.isWaitingForNewScramble,
+            state.value.disconnectReason,
             timerMode
         ) {
-            val shouldShowButtons = !state.value.isWaitingForNewScramble && when (timerMode) {
+            val shouldShowButtons = state.value.disconnectReason == null &&
+                !state.value.isWaitingForNewScramble && when (timerMode) {
                 TimerMode.TIMER -> state.value.timerState.runnerState == TimerRunnerState.STOPPED
                 TimerMode.TYPING -> !typingState.value.isInEditingMode && typingState.value.inputTimeText.isNotBlank()
             }
@@ -512,7 +585,7 @@ private fun Content(
                         rightIcon = IconSource.Vector(Icons.Rounded.Keyboard),
                         leftContentDescription = "Timer Mode",
                         rightContentDescription = "Manual Mode",
-                        enabled = !isTimerActive && !typingState.value.isInEditingMode,
+                        enabled = state.value.disconnectReason == null && !isTimerActive && !typingState.value.isInEditingMode,
                         modifier = Modifier.height(48.dp)
                     )
 
@@ -545,6 +618,8 @@ private fun Content(
                         bottom.linkTo(currentSolveView.top, margin = 8.dp)
                         start.linkTo(parent.start)
                         end.linkTo(parent.end)
+                        width = Dimension.fillToConstraints
+                        height = Dimension.fillToConstraints
                     }
             ) {
                 ScrambleView(
@@ -552,11 +627,16 @@ private fun Content(
                     waitingStatus = state.value.waitingStatus,
                     acknowledgedUsersCount = state.value.acknowledgedUsersCount,
                     requiredAckUsersCount = state.value.requiredAckUsersCount,
+                    modifier = Modifier.fillMaxSize()
                 )
             }
 
+            // Fixed 64.dp container height across both Timer and Manual modes prevents vertical shift of ScrambleView
             Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
+                    .fillMaxWidth()
+                    .height(64.dp)
                     .constrainAs(currentSolveView) {
                         centerTo(parent)
                         top.linkTo(parent.top)
@@ -570,9 +650,7 @@ private fun Content(
                         formattedTime = timerFormattedTime,
                         penalty = timerPenalty,
                         textColor = if (!state.value.isWaitingForNewScramble) timerColor.value else disabledTimerColor,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(64.dp)
+                        modifier = Modifier.fillMaxSize()
                     )
 
                     TimerMode.TYPING -> {
@@ -601,7 +679,7 @@ private fun Content(
                                 onToggleTypingEditingMode(false)
                             },
                             penalty = typingState.value.penalty,
-                            textColor = if (state.value.isWaitingForNewScramble || typingState.value.inputTimeText.isBlank()) {
+                            textColor = if (state.value.isWaitingForNewScramble || (!typingState.value.isInEditingMode && typingState.value.inputTimeText.isBlank())) {
                                 disabledTimerColor
                             } else {
                                 timerColor.value
@@ -642,7 +720,7 @@ private fun Content(
             }
 
             AnimatedVisibility(
-                visible = !isTimerActive,
+                visible = !isTimerActive && !isTypingEditing,
                 enter = visibilityEnterTransition,
                 exit = visibilityExitTransition,
                 modifier = Modifier.constrainAs(bottomToolbar) {
@@ -756,7 +834,7 @@ private fun TypingSolveView(
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
     penalty: PenaltyUi = PenaltyUi.NO_PENALTY,
-    textColor: Color = MaterialTheme.colorScheme.onPrimary,
+    textColor: Color = MaterialTheme.colorScheme.onBackground,
     focusManager: FocusManager = LocalFocusManager.current
 ) = DisableSelection {
     CompositionLocalProvider(
@@ -816,7 +894,7 @@ private fun CurrentSolveResults(
 ) = LazyRow(
     state = listState,
     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-    horizontalArrangement = Arrangement.spacedBy(4.dp),
+    horizontalArrangement = Arrangement.spacedBy(6.dp),
     verticalAlignment = Alignment.CenterVertically,
     modifier = modifier
         .clip(shape)
@@ -872,22 +950,39 @@ private fun ResultPill(
 ) = Surface(
     shape = RoundedCornerShape(100),
     border = BorderStroke(
-        width = 2.dp,
-        color = if (isAdmin) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+        width = 1.dp,
+        color = MaterialTheme.colorScheme.outline
     ),
-    color = MaterialTheme.colorScheme.primaryContainer,
-    contentColor = MaterialTheme.colorScheme.onPrimary,
+    color = MaterialTheme.colorScheme.background.copy(alpha = 0.6f),
+    contentColor = MaterialTheme.colorScheme.onBackground,
+    modifier = Modifier
+        .height(32.dp)
+        .widthIn(min = 104.dp)
 ) {
-    val label = if (isAdmin) "★ $username: $result" else "$username: $result"
-    Text(
-        text = label,
-        style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.onBackground,
-        textAlign = TextAlign.Center,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.padding(8.dp)
-    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+        modifier = Modifier
+            .fillMaxHeight()
+            .padding(horizontal = 10.dp)
+    ) {
+        if (isAdmin) {
+            Icon(
+                imageVector = Icons.Rounded.Star,
+                contentDescription = "Admin",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(14.dp)
+            )
+        }
+        Text(
+            text = "$username: $result",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onBackground,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 @Composable
@@ -946,7 +1041,7 @@ private fun ScrambleView(
                 color = contentColor,
                 textAlign = TextAlign.Center,
                 overflow = TextOverflow.Ellipsis,
-                modifier = modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth()
             )
         }
     }
