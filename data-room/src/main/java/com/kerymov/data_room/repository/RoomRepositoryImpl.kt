@@ -8,6 +8,7 @@ import com.kerymov.data_room.dataSources.RoomFullDataException
 import com.kerymov.data_room.dataSources.RoomNotFoundDataException
 import com.kerymov.data_room.dataSources.RoundAlreadyAdvancedDataException
 import com.kerymov.data_room.dataSources.UserNotInRoomDataException
+import com.kerymov.data_room.models.mappers.isValidParticipant
 import com.kerymov.data_room.models.mappers.parseEvent
 import com.kerymov.data_room.models.mappers.toDomainRoomSession
 import com.kerymov.data_room.models.mappers.toDomainSolve
@@ -107,14 +108,18 @@ class RoomRepositoryImpl(
                     return@collect
                 }
 
-                val isUserPresent = roomDto.connectedUsers.containsKey(currentUid)
+                val selfEntry = roomDto.connectedUsers[currentUid]
+                val isUserPresent = selfEntry != null && selfEntry.isValidParticipant(currentUid)
                 if (isUserPresent) {
                     hasSeenSelfConnected = true
                 } else if (hasSeenSelfConnected) {
-                    if (roomDto.kickedAt.containsKey(currentUid)) {
-                        send(BaseResult.Success(RoomSessionEvent.Disconnected(RoomDisconnectReason.KICKED_BY_ADMIN)))
-                        return@collect
+                    val reason = if (roomDto.kickedAt.containsKey(currentUid)) {
+                        RoomDisconnectReason.KICKED_BY_ADMIN
+                    } else {
+                        RoomDisconnectReason.SESSION_EXPIRED
                     }
+                    send(BaseResult.Success(RoomSessionEvent.Disconnected(reason)))
+                    return@collect
                 }
 
                 val event = parseEvent(roomDto.settings.event)
@@ -435,8 +440,8 @@ class RoomRepositoryImpl(
             is RoundAlreadyAdvancedDataException -> RoomException.RoundAlreadyAdvancedException
             is FirebaseFirestoreException -> {
                 when (throwable.code) {
-                    FirebaseFirestoreException.Code.PERMISSION_DENIED,
-                    FirebaseFirestoreException.Code.UNAUTHENTICATED -> RoomException.NotRoomAdminException
+                    FirebaseFirestoreException.Code.UNAUTHENTICATED -> RoomException.UnauthorizedException
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED -> RoomException.NotRoomAdminException
                     FirebaseFirestoreException.Code.NOT_FOUND -> RoomException.RoomNotFoundException
                     FirebaseFirestoreException.Code.UNAVAILABLE,
                     FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> CommonException.ConnectionException(throwable)

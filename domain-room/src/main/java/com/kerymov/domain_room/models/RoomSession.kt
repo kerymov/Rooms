@@ -14,6 +14,7 @@ enum class RoomDisconnectReason {
     KICKED_BY_ADMIN,
     ROOM_DELETED,
     CONNECTED_ELSEWHERE,
+    SESSION_EXPIRED,
 }
 
 sealed interface RoomSessionEvent {

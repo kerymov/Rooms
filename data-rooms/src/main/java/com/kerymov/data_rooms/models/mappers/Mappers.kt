@@ -32,12 +32,12 @@ fun RoomFirestoreDto.toDomainRoom(nowMillis: Long = System.currentTimeMillis()):
 
 fun RoomFirestoreDto.toDomainRoomDetails(nowMillis: Long = System.currentTimeMillis()): RoomDetails {
     val activeUserNames = if (this.connectedUsers.isNotEmpty()) {
-        this.connectedUsers.values
-            .filter { it.isActive(nowMillis) }
-            .sortedBy { it.joinedAt?.toDate()?.time ?: Long.MAX_VALUE }
-            .map { it.username }
+        this.connectedUsers.entries
+            .filter { (uid, user) -> uid.isNotBlank() && user.isActive(nowMillis) }
+            .sortedBy { it.value.joinedAt?.toDate()?.time ?: Long.MAX_VALUE }
+            .map { it.value.username.trim() }
     } else {
-        this.connectedUserNames
+        this.connectedUserNames.filter { it.isNotBlank() }
     }
 
     return RoomDetails(
@@ -47,13 +47,14 @@ fun RoomFirestoreDto.toDomainRoomDetails(nowMillis: Long = System.currentTimeMil
         administratorName = this.administratorName.orEmpty(),
         cachedScrambles = emptyList(),
         connectedUserNames = activeUserNames,
-        wasOnceConnectedUserNames = this.participantNames.values.toList(),
+        wasOnceConnectedUserNames = this.participantNames.values.filter { it.isNotBlank() },
         solves = emptyList(),
         settings = this.settings.toDomainModel()
     )
 }
 
 private fun ConnectedUserPresenceDto.isActive(nowMillis: Long): Boolean {
+    if (this.username.isBlank()) return false
     val lastHeartbeatMillis = this.lastHeartbeatAt?.toDate()?.time ?: return true
     return (nowMillis - lastHeartbeatMillis) <= STALE_USER_THRESHOLD_MS
 }

@@ -14,10 +14,17 @@ import com.kerymov.domain_room.models.RoomSession
 
 const val STALE_USER_THRESHOLD_MS = 90_000L
 
+fun ConnectedUserFirestoreDto.isValidParticipant(mapKeyUid: String = uid): Boolean {
+    val effectiveUid = uid.ifBlank { mapKeyUid }
+    return effectiveUid.isNotBlank() && username.isNotBlank()
+}
+
 fun ConnectedUserFirestoreDto.isActive(
     nowMillis: Long,
-    staleThresholdMs: Long = STALE_USER_THRESHOLD_MS
+    staleThresholdMs: Long = STALE_USER_THRESHOLD_MS,
+    mapKeyUid: String = uid
 ): Boolean {
+    if (!isValidParticipant(mapKeyUid)) return false
     val lastHeartbeatMillis = this.lastHeartbeatAt?.toDate()?.time ?: return true
     return (nowMillis - lastHeartbeatMillis) <= staleThresholdMs
 }
@@ -26,7 +33,13 @@ fun LiveRoomFirestoreDto.activeUsers(
     nowMillis: Long = System.currentTimeMillis(),
     staleThresholdMs: Long = STALE_USER_THRESHOLD_MS
 ): Map<String, ConnectedUserFirestoreDto> {
-    return connectedUsers.filterValues { it.isActive(nowMillis, staleThresholdMs) }
+    return connectedUsers.mapNotNull { (key, user) ->
+        if (key.isNotBlank() && user.isActive(nowMillis, staleThresholdMs, mapKeyUid = key)) {
+            key to user.copy(uid = user.uid.ifBlank { key })
+        } else {
+            null
+        }
+    }.toMap()
 }
 
 fun LiveRoomFirestoreDto.isAdminStaleOrAbsent(
@@ -35,7 +48,7 @@ fun LiveRoomFirestoreDto.isAdminStaleOrAbsent(
 ): Boolean {
     if (administratorUid.isBlank()) return true
     val adminPresence = connectedUsers[administratorUid] ?: return true
-    return !adminPresence.isActive(nowMillis, staleThresholdMs)
+    return !adminPresence.isActive(nowMillis, staleThresholdMs, mapKeyUid = administratorUid)
 }
 
 fun SolveResultFirestoreDto.toDomainResult(): Result {
@@ -73,18 +86,18 @@ fun LiveRoomFirestoreDto.toDomainRoomSession(
     val hasStaleUsers = activeMap.size < connectedUsers.size
     val adminStaleOrAbsent = isAdminStaleOrAbsent(nowMillis, staleThresholdMs)
 
-    val participants = activeMap.values
+    val participants = activeMap.entries
         .sortedWith(
-            compareBy<ConnectedUserFirestoreDto>(
-                { it.joinedAt?.toDate()?.time ?: Long.MAX_VALUE },
-                { it.uid }
+            compareBy<Map.Entry<String, ConnectedUserFirestoreDto>>(
+                { it.value.joinedAt?.toDate()?.time ?: Long.MAX_VALUE },
+                { it.key }
             )
         )
-        .map { user ->
+        .map { (uid, user) ->
             RoomParticipant(
-                uid = user.uid,
-                username = user.username,
-                isAdmin = user.uid == administratorUid,
+                uid = uid,
+                username = user.username.trim(),
+                isAdmin = uid == administratorUid,
                 joinedAtMillis = user.joinedAt?.toDate()?.time ?: 0L
             )
         }
@@ -117,12 +130,17 @@ fun LiveRoomFirestoreDto.toDomainRoomSession(
         activeUids.all { uid -> effectiveCurrentSolveDto.results.containsKey(uid) }
 
     val mergedParticipantNames = buildMap {
-        putAll(participantNames)
+        participantNames.forEach { (uid, name) ->
+            if (uid.isNotBlank() && name.isNotBlank()) put(uid, name.trim())
+        }
         activeMap.forEach { (uid, user) ->
-            if (user.username.isNotBlank()) put(uid, user.username)
+            if (uid.isNotBlank() && user.username.isNotBlank()) put(uid, user.username.trim())
         }
         effectiveCurrentSolveDto?.results?.forEach { (uid, result) ->
-            if (result.userName.isNotBlank()) put(uid, result.userName)
+            val effectiveUid = result.userUid.ifBlank { uid }
+            if (effectiveUid.isNotBlank() && result.userName.isNotBlank()) {
+                put(effectiveUid, result.userName.trim())
+            }
         }
     }
 
