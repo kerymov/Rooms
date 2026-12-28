@@ -31,6 +31,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.kerymov.ui_core.components.CenterDialogWindow
 import com.kerymov.ui_core.components.PasswordTextField
 import com.kerymov.ui_core.theme.RoomsTheme
 
@@ -53,6 +54,7 @@ fun RoomLoginDialog(
             usePlatformDefaultWidth = true
         )
     ) {
+        CenterDialogWindow()
         Content(
             title = title,
             password = password,

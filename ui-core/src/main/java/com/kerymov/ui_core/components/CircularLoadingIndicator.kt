@@ -14,6 +14,7 @@ fun CircularLoadingIndicator(modifier: Modifier = Modifier) {
     Dialog(
         onDismissRequest = { },
     ) {
+        CenterDialogWindow()
         CircularProgressIndicator(
             modifier = modifier.size(56.dp),
             color = MaterialTheme.colorScheme.background,

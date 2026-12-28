@@ -47,6 +47,7 @@ fun CustomAlertDialog(
     properties: DialogProperties = DialogProperties()
 ) = AlertDialog(
     title = {
+        CenterDialogWindow()
         Text(
             text = title,
             style = MaterialTheme.typography.titleLarge,
