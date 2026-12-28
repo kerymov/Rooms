@@ -76,14 +76,15 @@ fun Modifier.fadingEdge(
         this@drawWithContent.drawContent()
 
         sides.forEach { side ->
-            val (start, end) = this.size.getFadeOffsets(side)
-
             val staticWidth = if (isVisible) width.toPx() else 0f
             val widthPx = animatedWidth?.toPx() ?: staticWidth
+            if (widthPx <= 0f || this.size.width <= 0f || this.size.height <= 0f) return@forEach
 
-            val fraction = when(side) {
-                FadeSide.LEFT, FadeSide.RIGHT -> widthPx / this.size.width * 2
-                FadeSide.BOTTOM, FadeSide.TOP -> widthPx / this.size.height * 2
+            val (start, end) = this.size.getFadeOffsets(side)
+
+            val fraction = when (side) {
+                FadeSide.LEFT, FadeSide.RIGHT -> (widthPx / this.size.width * 2).coerceIn(0.001f, 1f)
+                FadeSide.BOTTOM, FadeSide.TOP -> (widthPx / this.size.height * 2).coerceIn(0.001f, 1f)
             }
 
             drawRect(

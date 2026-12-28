@@ -15,6 +15,7 @@ import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -27,18 +28,19 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -74,6 +76,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.focus.FocusRequester
@@ -82,6 +85,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -371,7 +375,7 @@ fun RoomScreen(
         Box(
             modifier = modifier
                 .padding(contentPadding)
-                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                .navigationBarsPadding()
                 .fillMaxSize()
         ) {
             Content(
@@ -460,13 +464,17 @@ private fun Content(
     val isTypingEditing by remember {
         derivedStateOf { timerMode == TimerMode.TYPING && typingState.value.isInEditingMode }
     }
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val navBarBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val imeAboveNavBarDp = with(density) { (imeBottomPx - navBarBottomPx).coerceAtLeast(0).toDp() }
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
 
     val resultsListState = rememberLazyListState()
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .background(MaterialTheme.colorScheme.background)
             .pointerInput(
@@ -544,8 +552,12 @@ private fun Content(
             onToggleActionButtonsVisibility(shouldShowButtons)
         }
 
+        val solveViewHeight = 64.dp
+        val spaceBelowCenteredSolve = ((maxHeight - solveViewHeight) / 2).coerceAtLeast(0.dp)
+        val keyboardOverlapShift = (imeAboveNavBarDp + 16.dp - spaceBelowCenteredSolve).coerceAtLeast(0.dp)
+
         ConstraintLayout(
-            modifier = Modifier.matchParentSize()
+            modifier = Modifier.fillMaxSize()
         ) {
             val (
                 topToolbar,
@@ -631,16 +643,16 @@ private fun Content(
                 )
             }
 
-            // Fixed 64.dp container height across both Timer and Manual modes prevents vertical shift of ScrambleView
+            // Fixed 64.dp container height across both Timer and Manual modes prevents vertical shift of ScrambleView.
+            // When the soft keyboard approaches/overlaps the centered input, lift it just enough to keep 16.dp clearance.
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(64.dp)
+                    .height(solveViewHeight)
                     .constrainAs(currentSolveView) {
-                        centerTo(parent)
                         top.linkTo(parent.top)
-                        bottom.linkTo(parent.bottom)
+                        bottom.linkTo(parent.bottom, margin = keyboardOverlapShift * 2)
                         start.linkTo(parent.start)
                         end.linkTo(parent.end)
                     }
@@ -993,56 +1005,88 @@ private fun ScrambleView(
     requiredAckUsersCount: Int,
     modifier: Modifier = Modifier,
     contentColor: Color = contentColorFor(backgroundColor = MaterialTheme.colorScheme.background)
-) = Box(
-    contentAlignment = Alignment.Center,
-    modifier = modifier
 ) {
-    when {
-        scramble == null || waitingStatus == WaitingStatus.LOADING_SCRAMBLE -> {
-            Text(
-                text = "Waiting for a scramble...",
-                style = MaterialTheme.typography.scramble,
-                color = contentColor,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
+    val backgroundColor = MaterialTheme.colorScheme.background
+    val scrollState = rememberScrollState()
 
-        waitingStatus == WaitingStatus.SYNCING_SCRAMBLE -> {
-            val progressText = if (requiredAckUsersCount > 0) {
-                "Syncing scramble ($acknowledgedUsersCount/$requiredAckUsersCount)..."
-            } else {
-                "Syncing scramble..."
+    LaunchedEffect(scramble?.scramble) {
+        scrollState.scrollTo(0)
+    }
+
+    val isScrambleVisible = scramble != null && waitingStatus == WaitingStatus.NONE
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .clipToBounds()
+            .fadingEdge(
+                FadeSide.TOP,
+                color = backgroundColor,
+                width = 16.dp,
+                spec = tween(200),
+                isVisible = isScrambleVisible && scrollState.canScrollBackward
+            )
+            .fadingEdge(
+                FadeSide.BOTTOM,
+                color = backgroundColor,
+                width = 24.dp,
+                spec = tween(200),
+                isVisible = isScrambleVisible && scrollState.canScrollForward
+            )
+    ) {
+        when {
+            scramble == null || waitingStatus == WaitingStatus.LOADING_SCRAMBLE -> {
+                Text(
+                    text = "Waiting for a scramble...",
+                    style = MaterialTheme.typography.scramble,
+                    color = contentColor,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
-            Text(
-                text = progressText,
-                style = MaterialTheme.typography.scramble,
-                color = contentColor,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
 
-        waitingStatus == WaitingStatus.WAITING_FOR_OTHERS -> {
-            Text(
-                text = "Waiting for other participants...",
-                style = MaterialTheme.typography.scramble,
-                color = contentColor,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
+            waitingStatus == WaitingStatus.SYNCING_SCRAMBLE -> {
+                val progressText = if (requiredAckUsersCount > 0) {
+                    "Syncing scramble ($acknowledgedUsersCount/$requiredAckUsersCount)..."
+                } else {
+                    "Syncing scramble..."
+                }
+                Text(
+                    text = progressText,
+                    style = MaterialTheme.typography.scramble,
+                    color = contentColor,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
 
-        else -> {
-            val scrambleText = scramble.scramble.replace(" ", " ".repeat(2))
-            Text(
-                text = scrambleText,
-                style = MaterialTheme.typography.scramble,
-                color = contentColor,
-                textAlign = TextAlign.Center,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth()
-            )
+            waitingStatus == WaitingStatus.WAITING_FOR_OTHERS -> {
+                Text(
+                    text = "Waiting for other participants...",
+                    style = MaterialTheme.typography.scramble,
+                    color = contentColor,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            else -> {
+                val scrambleText = scramble.scramble.replace(" ", " ".repeat(2))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scrollState)
+                ) {
+                    Text(
+                        text = scrambleText,
+                        style = MaterialTheme.typography.scramble,
+                        color = contentColor,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
         }
     }
 }
