@@ -1,12 +1,20 @@
 package com.kerymov.ui_core.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -21,13 +29,21 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.kerymov.ui_core.R
+import com.kerymov.ui_core.models.SyncStatusUi
+import com.kerymov.ui_core.theme.RoomsTheme
 
 @Immutable
 data class TopAppBarInteractionItem(
@@ -92,7 +108,8 @@ fun CenterAlignedTopBar(
 fun TopBar(
     item: TopAppBarItem,
     modifier: Modifier = Modifier,
-    scrollBehaviour: TopAppBarScrollBehavior = TopAppBarDefaults.enterAlwaysScrollBehavior(),
+    scrollBehaviour: TopAppBarScrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(),
+    syncStatus: SyncStatusUi = SyncStatusUi.Hidden,
 ) {
     Column {
         val shouldShowDivider by remember {
@@ -100,7 +117,21 @@ fun TopBar(
         }
         TopAppBar(
             title = {
-                Title(text = item.title)
+                AnimatedContent(
+                    targetState = syncStatus,
+                    transitionSpec = { fadeIn() togetherWith fadeOut() },
+                    label = "topBarSyncStatus"
+                ) { status ->
+                    when (status) {
+                        SyncStatusUi.Hidden -> Title(text = item.title)
+                        SyncStatusUi.WaitingForNetwork -> SyncStatusTitle(
+                            text = stringResource(R.string.sync_status_waiting_for_network)
+                        )
+                        SyncStatusUi.Updating -> SyncStatusTitle(
+                            text = stringResource(R.string.sync_status_updating)
+                        )
+                    }
+                }
             },
             navigationIcon = {
                 item.navigationItem?.let {
@@ -147,6 +178,30 @@ private fun Title(text: String) {
 }
 
 @Composable
+private fun SyncStatusTitle(text: String) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.semantics(mergeDescendants = true) {
+            liveRegion = LiveRegionMode.Polite
+        }
+    ) {
+        CircularProgressIndicator(
+            color = MaterialTheme.colorScheme.primary,
+            strokeWidth = 2.dp,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Text(
+            text = text,
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onBackground,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
 private fun TopBarIconButton(
     icon: ImageVector,
     onClick: () -> Unit
@@ -161,13 +216,28 @@ private fun TopBarIconButton(
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Preview
+@Preview(showBackground = true)
 @Composable
 private fun TopBarPreview() {
-    CenterAlignedTopBar(
-        item = TopAppBarItem(
-            title = "Rooms",
-            navigationItem = TopAppBarInteractionItem(Icons.Filled.Add) { },
+    RoomsTheme {
+        TopBar(
+            item = TopAppBarItem(
+                title = "Rooms",
+                navigationItem = TopAppBarInteractionItem(Icons.Filled.Add) { },
+            ),
+            syncStatus = SyncStatusUi.WaitingForNetwork
         )
-    )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Preview(showBackground = true)
+@Composable
+private fun TopBarUpdatingPreview() {
+    RoomsTheme {
+        TopBar(
+            item = TopAppBarItem(title = "Rooms"),
+            syncStatus = SyncStatusUi.Updating
+        )
+    }
 }
