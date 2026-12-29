@@ -59,6 +59,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.contentColorFor
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -125,6 +126,7 @@ import com.kerymov.ui_core.components.ErrorCard
 import com.kerymov.ui_core.components.TopAppBarInteractionItem
 import com.kerymov.ui_core.components.TopAppBarItem
 import com.kerymov.ui_core.components.TopBar
+import com.kerymov.ui_core.models.SyncStatusUi
 import com.kerymov.ui_core.theme.RoomsTheme
 import com.kerymov.ui_core.theme.scramble
 import com.kerymov.ui_core.utils.FadeSide
@@ -176,6 +178,7 @@ fun RoomScreen(
 
     val resultsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val managementSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val topAppBarScrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(canScroll = { false })
 
     val isConnectedToRoom by remember {
         derivedStateOf { roomUiState.value.disconnectReason == null }
@@ -253,6 +256,10 @@ fun RoomScreen(
 
     val errorMessage by remember {
         derivedStateOf { roomUiState.value.errorMessage }
+    }
+
+    val syncStatusUi by remember {
+        derivedStateOf { roomUiState.value.syncStatusUi }
     }
 
     val topBarAlpha = animateFloatAsState(
@@ -404,6 +411,12 @@ fun RoomScreen(
                         ),
                         actions = actions,
                     ),
+                    syncStatus = if (isTimerActive || disconnectReason != null) {
+                        SyncStatusUi.Hidden
+                    } else {
+                        syncStatusUi
+                    },
+                    scrollBehaviour = topAppBarScrollBehavior,
                     modifier = Modifier
                         .fillMaxWidth()
                         .graphicsLayer { alpha = topBarAlpha.value }

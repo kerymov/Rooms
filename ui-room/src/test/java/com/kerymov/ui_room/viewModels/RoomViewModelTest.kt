@@ -5,6 +5,10 @@ import com.kerymov.domain_common_speedcubing.models.Penalty
 import com.kerymov.domain_common_speedcubing.models.Scramble
 import com.kerymov.domain_common_speedcubing.models.Solve
 import com.kerymov.domain_core.exceptions.CommonException
+import com.kerymov.domain_core.sync.NetworkMonitor
+import com.kerymov.domain_core.sync.SyncState
+import com.kerymov.domain_core.sync.SyncStatus
+import com.kerymov.domain_core.sync.SyncedData
 import com.kerymov.domain_core.user.UserProvider
 import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_room.exceptions.RoomException
@@ -28,6 +32,7 @@ import com.kerymov.domain_room.useCases.SendSolveResultUseCase
 import com.kerymov.domain_room.useCases.TransferAdminRightsUseCase
 import com.kerymov.ui_common_speedcubing.models.EventUi
 import com.kerymov.ui_common_speedcubing.models.PenaltyUi
+import com.kerymov.ui_core.models.SyncStatusUi
 import com.kerymov.ui_room.models.RoomDetailsUi
 import com.kerymov.ui_room.models.SettingsUi
 import com.kerymov.ui_room.utils.TimerRunner
@@ -42,6 +47,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -74,9 +80,22 @@ class RoomViewModelTest {
     private lateinit var removeUserUseCase: RemoveUserUseCase
     private lateinit var transferAdminRightsUseCase: TransferAdminRightsUseCase
     private lateinit var prewarmScrambleUseCase: PrewarmScrambleUseCase
+    private lateinit var isOnlineFlow: MutableStateFlow<Boolean>
+    private lateinit var networkMonitor: NetworkMonitor
 
-    private lateinit var sessionFlow: MutableSharedFlow<BaseResult<RoomSessionEvent>>
+    private lateinit var sessionFlow: MutableSharedFlow<SyncedData<RoomSessionEvent>>
     private var fakeElapsedRealtimeMs = 1_000L
+
+    private fun syncedEvent(
+        event: RoomSessionEvent?,
+        status: SyncStatus = SyncStatus.Synced,
+        hasPendingWrites: Boolean = false,
+        isFromCache: Boolean = false
+    ) = SyncedData(
+        data = event,
+        syncState = SyncState(status = status, hasPendingWrites = hasPendingWrites),
+        isFromCache = isFromCache
+    )
 
     private val defaultRoomDetails = RoomDetailsUi(
         id = "room-1",
@@ -108,6 +127,10 @@ class RoomViewModelTest {
         removeUserUseCase = mockk()
         transferAdminRightsUseCase = mockk()
         prewarmScrambleUseCase = mockk(relaxed = true)
+        isOnlineFlow = MutableStateFlow(true)
+        networkMonitor = object : NetworkMonitor {
+            override val isOnline = isOnlineFlow
+        }
 
         sessionFlow = MutableSharedFlow(replay = 1)
         fakeElapsedRealtimeMs = 1_000L
@@ -149,6 +172,7 @@ class RoomViewModelTest {
         removeUserUseCase = removeUserUseCase,
         transferAdminRightsUseCase = transferAdminRightsUseCase,
         prewarmScrambleUseCase = prewarmScrambleUseCase,
+        networkMonitor = networkMonitor,
         ioDispatcher = testDispatcher,
         applicationScope = CoroutineScope(SupervisorJob() + testDispatcher)
     ).apply {
@@ -160,7 +184,7 @@ class RoomViewModelTest {
         val viewModel = createViewModel()
         val solve1 = Solve(1, Scramble("R U R' U'", "<svg/>"), emptyList())
         sessionFlow.emit(
-            BaseResult.Success(
+            syncedEvent(
                 RoomSessionEvent.Active(
                     RoomSession(
                         roomId = "room-1",
@@ -209,7 +233,7 @@ class RoomViewModelTest {
         val viewModel = createViewModel()
 
         sessionFlow.emit(
-            BaseResult.Success(
+            syncedEvent(
                 RoomSessionEvent.Active(
                     RoomSession(
                         roomId = "room-1",
@@ -267,7 +291,7 @@ class RoomViewModelTest {
             allParticipantNames = emptyMap(),
             usersLimit = 10
         )
-        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Active(activeAdminSession)))
+        sessionFlow.emit(syncedEvent(RoomSessionEvent.Active(activeAdminSession)))
         viewModel.tryPruneStaleUsersIfResponsible(nowMillis = 100_000L)
 
         coVerify(exactly = 0) { pruneStaleUsersUseCase("room-1") }
@@ -280,7 +304,7 @@ class RoomViewModelTest {
                 RoomParticipant("uid-b", "Bob", isAdmin = false)
             )
         )
-        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Active(staleAdminSession)))
+        sessionFlow.emit(syncedEvent(RoomSessionEvent.Active(staleAdminSession)))
         viewModel.tryPruneStaleUsersIfResponsible(nowMillis = 200_000L)
 
         coVerify(exactly = 1) { pruneStaleUsersUseCase("room-1") }
@@ -380,13 +404,13 @@ class RoomViewModelTest {
             usersLimit = 10
         )
 
-        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Active(baseSession)))
+        sessionFlow.emit(syncedEvent(RoomSessionEvent.Active(baseSession)))
 
         coEvery { fetchSolvesHistoryUseCase("room-1", beforeSolveNumber = 2, limit = 2) } returns
             BaseResult.Success(listOf(finalizedRound1))
 
         sessionFlow.emit(
-            BaseResult.Success(
+            syncedEvent(
                 RoomSessionEvent.Active(baseSession.copy(currentSolveNumber = 2, currentSolve = round2))
             )
         )
@@ -403,7 +427,7 @@ class RoomViewModelTest {
         val viewModel = createViewModel()
         val solve1 = Solve(1, Scramble("R U R' U'", "<svg/>"), emptyList())
         sessionFlow.emit(
-            BaseResult.Success(
+            syncedEvent(
                 RoomSessionEvent.Active(
                     RoomSession(
                         roomId = "room-1",
@@ -454,7 +478,7 @@ class RoomViewModelTest {
     fun `kicked user immediately clears own session and keeps leaveRoom idempotent`() = runTest {
         val viewModel = createViewModel()
 
-        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Disconnected(RoomDisconnectReason.KICKED_BY_ADMIN)))
+        sessionFlow.emit(syncedEvent(RoomSessionEvent.Disconnected(RoomDisconnectReason.KICKED_BY_ADMIN)))
 
         assertEquals(RoomDisconnectReason.KICKED_BY_ADMIN, viewModel.uiState.value.disconnectReason)
         coVerify(exactly = 1) { leaveRoomUseCase("room-1") }
@@ -470,7 +494,7 @@ class RoomViewModelTest {
     fun `room deleted immediately clears own session and keeps leaveRoom idempotent`() = runTest {
         val viewModel = createViewModel()
 
-        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Disconnected(RoomDisconnectReason.ROOM_DELETED)))
+        sessionFlow.emit(syncedEvent(RoomSessionEvent.Disconnected(RoomDisconnectReason.ROOM_DELETED)))
 
         assertEquals(RoomDisconnectReason.ROOM_DELETED, viewModel.uiState.value.disconnectReason)
         coVerify(exactly = 1) { leaveRoomUseCase("room-1") }
@@ -535,7 +559,7 @@ class RoomViewModelTest {
         val viewModel = createViewModel()
         val solve1 = Solve(1, Scramble("R U R' U'", "<svg/>"), emptyList())
         sessionFlow.emit(
-            BaseResult.Success(
+            syncedEvent(
                 RoomSessionEvent.Active(
                     RoomSession(
                         roomId = "room-1",
@@ -613,7 +637,7 @@ class RoomViewModelTest {
             allParticipantNames = mapOf("uid-admin" to "Admin", "uid-2" to "Bob"),
             usersLimit = 10
         )
-        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Active(activeSession)))
+        sessionFlow.emit(syncedEvent(RoomSessionEvent.Active(activeSession)))
 
         viewModel.toggleTimerMode(TimerMode.TYPING)
         viewModel.updateTypingInputTimeText("950")
@@ -625,7 +649,7 @@ class RoomViewModelTest {
         assertEquals(WaitingStatus.WAITING_FOR_OTHERS, viewModel.uiState.value.waitingStatus)
 
         // Incoming heartbeat snapshot while submission is still in flight
-        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Active(activeSession)))
+        sessionFlow.emit(syncedEvent(RoomSessionEvent.Active(activeSession)))
 
         assertEquals(WaitingStatus.WAITING_FOR_OTHERS, viewModel.uiState.value.waitingStatus)
         assertTrue(viewModel.uiState.value.isWaitingForNewScramble)
@@ -661,7 +685,7 @@ class RoomViewModelTest {
             allParticipantNames = mapOf("uid-admin" to "Admin", "uid-2" to "Bob"),
             usersLimit = 10
         )
-        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Active(round1Session)))
+        sessionFlow.emit(syncedEvent(RoomSessionEvent.Active(round1Session)))
 
         viewModel.toggleTimerMode(TimerMode.TYPING)
         viewModel.updateTypingInputTimeText("1100")
@@ -673,7 +697,7 @@ class RoomViewModelTest {
 
         // New round arrives while round 1 submission is still in flight and is syncing scramble
         sessionFlow.emit(
-            BaseResult.Success(
+            syncedEvent(
                 RoomSessionEvent.Active(
                     round1Session.copy(
                         currentSolveNumber = 2,
@@ -841,7 +865,7 @@ class RoomViewModelTest {
     fun `CONNECTED_ELSEWHERE disconnects cleanly without clearing the other session`() = runTest {
         val viewModel = createViewModel()
 
-        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Disconnected(RoomDisconnectReason.CONNECTED_ELSEWHERE)))
+        sessionFlow.emit(syncedEvent(RoomSessionEvent.Disconnected(RoomDisconnectReason.CONNECTED_ELSEWHERE)))
 
         assertEquals(RoomDisconnectReason.CONNECTED_ELSEWHERE, viewModel.uiState.value.disconnectReason)
         coVerify(exactly = 0) { leaveRoomUseCase("room-1") }
@@ -858,7 +882,7 @@ class RoomViewModelTest {
         val viewModel = createViewModel()
 
         sessionFlow.emit(
-            BaseResult.Success(
+            syncedEvent(
                 RoomSessionEvent.Active(
                     RoomSession(
                         roomId = "room-1",
@@ -901,6 +925,293 @@ class RoomViewModelTest {
         viewModel.stopTimer()
         assertEquals(com.kerymov.ui_room.utils.TimerRunnerState.STOPPED, viewModel.uiState.value.timerState.runnerState)
         assertEquals(viewModel.liveTimerMillis.value, viewModel.uiState.value.timerState.timeInMilliseconds)
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `syncStatusUi transitions WaitingForNetwork to Updating to Hidden and sends heartbeat automatically`() = runTest {
+        val viewModel = createViewModel()
+        val session = RoomSession(
+            roomId = "room-1",
+            roomName = "Test Room",
+            event = Event.THREE_BY_THREE,
+            administratorUid = "uid-admin",
+            administratorName = "Admin",
+            currentSolveNumber = 1,
+            currentSolve = Solve(1, Scramble("R U", "<svg/>"), emptyList()),
+            isCurrentRoundReady = true,
+            acknowledgedUsersCount = 1,
+            requiredAckUsersCount = 1,
+            hasCurrentUserAcknowledged = true,
+            areAllConnectedUsersFinishedCurrentSolve = false,
+            hasStaleUsers = false,
+            isAdminStaleOrAbsent = false,
+            connectedUsers = listOf(RoomParticipant("uid-admin", "Admin", isAdmin = true)),
+            allParticipantNames = mapOf("uid-admin" to "Admin"),
+            usersLimit = 10
+        )
+
+        sessionFlow.emit(
+            syncedEvent(
+                event = RoomSessionEvent.Active(session),
+                status = SyncStatus.Offline(hasCachedData = true),
+                hasPendingWrites = true,
+                isFromCache = true
+            )
+        )
+        assertEquals(SyncStatusUi.WaitingForNetwork, viewModel.uiState.value.syncStatusUi)
+
+        sessionFlow.emit(
+            syncedEvent(
+                event = RoomSessionEvent.Active(session),
+                status = SyncStatus.Syncing,
+                isFromCache = true
+            )
+        )
+        assertEquals(SyncStatusUi.Updating, viewModel.uiState.value.syncStatusUi)
+        coVerify(exactly = 1) { sendHeartbeatUseCase("room-1") }
+
+        sessionFlow.emit(syncedEvent(event = RoomSessionEvent.Active(session), status = SyncStatus.Synced))
+        assertEquals(SyncStatusUi.Hidden, viewModel.uiState.value.syncStatusUi)
+
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `joining room offline immediately shows WaitingForNetwork without waiting for transaction timeout and auto-joins online`() = runTest {
+        isOnlineFlow.value = false
+        coEvery { joinRoomUseCase("room-1") } returns BaseResult.Success(Unit)
+
+        val viewModel = createViewModel()
+        assertEquals(SyncStatusUi.WaitingForNetwork, viewModel.uiState.value.syncStatusUi)
+        assertEquals(null, viewModel.uiState.value.errorMessage)
+        // Must NOT call joinRoomUseCase (runTransaction) while offline
+        coVerify(exactly = 0) { joinRoomUseCase("room-1") }
+
+        // Network returns -> automatically joins and starts observing session
+        isOnlineFlow.value = true
+
+        coVerify(exactly = 1) { joinRoomUseCase("room-1") }
+        coVerify(exactly = 1) { observeRoomSessionUseCase("room-1") }
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `in-flight joinRoom shows Updating immediately and clears on success`() = runTest {
+        val joinDeferred = CompletableDeferred<BaseResult<Unit>>()
+        coEvery { joinRoomUseCase("room-1") } coAnswers { joinDeferred.await() }
+
+        val viewModel = createViewModel()
+        assertEquals(SyncStatusUi.Updating, viewModel.uiState.value.syncStatusUi)
+
+        joinDeferred.complete(BaseResult.Success(Unit))
+        coVerify(exactly = 1) { observeRoomSessionUseCase("room-1") }
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `non-connection SyncStatus Error during active session surfaces errorMessage without re-running handleActiveSession`() = runTest {
+        val viewModel = createViewModel()
+        val session = RoomSession(
+            roomId = "room-1",
+            roomName = "Test Room",
+            event = Event.THREE_BY_THREE,
+            administratorUid = "uid-admin",
+            administratorName = "Admin",
+            currentSolveNumber = 1,
+            currentSolve = Solve(1, Scramble("R U", "<svg/>"), emptyList()),
+            isCurrentRoundReady = true,
+            acknowledgedUsersCount = 1,
+            requiredAckUsersCount = 1,
+            hasCurrentUserAcknowledged = true,
+            areAllConnectedUsersFinishedCurrentSolve = false,
+            hasStaleUsers = false,
+            isAdminStaleOrAbsent = false,
+            connectedUsers = listOf(RoomParticipant("uid-admin", "Admin", isAdmin = true)),
+            allParticipantNames = mapOf("uid-admin" to "Admin"),
+            usersLimit = 10
+        )
+
+        sessionFlow.emit(syncedEvent(event = RoomSessionEvent.Active(session), status = SyncStatus.Synced))
+        assertEquals(null, viewModel.uiState.value.errorMessage)
+
+        sessionFlow.emit(
+            syncedEvent(
+                event = RoomSessionEvent.Active(session),
+                status = SyncStatus.Error(
+                    exception = RoomException.PermissionDeniedException,
+                    hasCachedData = true
+                )
+            )
+        )
+
+        assertEquals(
+            "You don't have permission to perform this action",
+            viewModel.uiState.value.errorMessage
+        )
+        assertEquals(SyncStatusUi.Hidden, viewModel.uiState.value.syncStatusUi)
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `pure sync status transitions on unchanged session do not wipe errorMessage or re-trigger side effects`() = runTest {
+        val viewModel = createViewModel()
+        val session = RoomSession(
+            roomId = "room-1",
+            roomName = "Test Room",
+            event = Event.THREE_BY_THREE,
+            administratorUid = "uid-admin",
+            administratorName = "Admin",
+            currentSolveNumber = 1,
+            currentSolve = Solve(1, Scramble("R U", "<svg/>"), emptyList()),
+            isCurrentRoundReady = true,
+            acknowledgedUsersCount = 1,
+            requiredAckUsersCount = 1,
+            hasCurrentUserAcknowledged = true,
+            areAllConnectedUsersFinishedCurrentSolve = false,
+            hasStaleUsers = false,
+            isAdminStaleOrAbsent = false,
+            connectedUsers = listOf(RoomParticipant("uid-admin", "Admin", isAdmin = true)),
+            allParticipantNames = mapOf("uid-admin" to "Admin"),
+            usersLimit = 10
+        )
+
+        sessionFlow.emit(syncedEvent(event = RoomSessionEvent.Active(session), status = SyncStatus.Synced))
+        coVerify(exactly = 1) { prewarmScrambleUseCase(Event.THREE_BY_THREE) }
+
+        // Surface an error message from an action
+        coEvery { removeUserUseCase("room-1", "uid-2") } returns
+            BaseResult.Error(RoomException.UserNotInRoomException)
+        viewModel.removeUser("uid-2")
+        assertEquals("User is no longer in the room", viewModel.uiState.value.errorMessage)
+
+        // Sync status transitions with the exact same session must NOT wipe errorMessage or re-run prewarm
+        sessionFlow.emit(
+            syncedEvent(
+                event = RoomSessionEvent.Active(session),
+                status = SyncStatus.Offline(hasCachedData = true),
+                isFromCache = true
+            )
+        )
+        sessionFlow.emit(
+            syncedEvent(
+                event = RoomSessionEvent.Active(session),
+                status = SyncStatus.Syncing,
+                isFromCache = true
+            )
+        )
+        sessionFlow.emit(syncedEvent(event = RoomSessionEvent.Active(session), status = SyncStatus.Synced))
+
+        assertEquals("User is no longer in the room", viewModel.uiState.value.errorMessage)
+        coVerify(exactly = 1) { prewarmScrambleUseCase(Event.THREE_BY_THREE) }
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `recovery from WaitingForNetwork while backgrounded or on non-connection Error does not send heartbeat`() = runTest {
+        val viewModel = createViewModel()
+        val session = RoomSession(
+            roomId = "room-1",
+            roomName = "Test Room",
+            event = Event.THREE_BY_THREE,
+            administratorUid = "uid-admin",
+            administratorName = "Admin",
+            currentSolveNumber = 1,
+            currentSolve = Solve(1, Scramble("R U", "<svg/>"), emptyList()),
+            isCurrentRoundReady = true,
+            acknowledgedUsersCount = 1,
+            requiredAckUsersCount = 1,
+            hasCurrentUserAcknowledged = true,
+            areAllConnectedUsersFinishedCurrentSolve = false,
+            hasStaleUsers = false,
+            isAdminStaleOrAbsent = false,
+            connectedUsers = listOf(RoomParticipant("uid-admin", "Admin", isAdmin = true)),
+            allParticipantNames = mapOf("uid-admin" to "Admin"),
+            usersLimit = 10
+        )
+
+        sessionFlow.emit(
+            syncedEvent(
+                event = RoomSessionEvent.Active(session),
+                status = SyncStatus.Offline(hasCachedData = true),
+                isFromCache = true
+            )
+        )
+        assertEquals(SyncStatusUi.WaitingForNetwork, viewModel.uiState.value.syncStatusUi)
+
+        // App goes to background, then network recovers while still backgrounded -> must NOT send heartbeat
+        viewModel.onAppBackgrounded()
+        sessionFlow.emit(syncedEvent(event = RoomSessionEvent.Active(session), status = SyncStatus.Synced))
+        coVerify(exactly = 0) { sendHeartbeatUseCase("room-1") }
+
+        // Return to foreground (sends 1 foreground heartbeat), then go Offline -> Error (Hidden) -> must NOT send extra heartbeat
+        viewModel.onAppForegrounded()
+        coVerify(exactly = 1) { sendHeartbeatUseCase("room-1") }
+
+        sessionFlow.emit(
+            syncedEvent(
+                event = RoomSessionEvent.Active(session),
+                status = SyncStatus.Offline(hasCachedData = true),
+                isFromCache = true
+            )
+        )
+        sessionFlow.emit(
+            syncedEvent(
+                event = RoomSessionEvent.Active(session),
+                status = SyncStatus.Error(
+                    exception = RoomException.PermissionDeniedException,
+                    hasCachedData = true
+                )
+            )
+        )
+        coVerify(exactly = 1) { sendHeartbeatUseCase("room-1") }
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `no Hidden flicker between connectToRoom success and first InitialLoading emission`() = runTest {
+        val viewModel = createViewModel()
+        // connectToRoom succeeded -> syncStatusUi starts as Updating
+        assertEquals(SyncStatusUi.Updating, viewModel.uiState.value.syncStatusUi)
+
+        // First emission from observeRoomSession is InitialLoading -> must remain Updating, NOT flicker to Hidden
+        sessionFlow.emit(
+            syncedEvent(
+                event = null,
+                status = SyncStatus.InitialLoading,
+                isFromCache = true
+            )
+        )
+        assertEquals(SyncStatusUi.Updating, viewModel.uiState.value.syncStatusUi)
+
+        // Server snapshot arrives -> transitions cleanly to Hidden
+        sessionFlow.emit(
+            syncedEvent(
+                event = RoomSessionEvent.Active(
+                    RoomSession(
+                        roomId = "room-1",
+                        roomName = "Test Room",
+                        event = Event.THREE_BY_THREE,
+                        administratorUid = "uid-admin",
+                        administratorName = "Admin",
+                        currentSolveNumber = 1,
+                        currentSolve = Solve(1, Scramble("R U", "<svg/>"), emptyList()),
+                        isCurrentRoundReady = true,
+                        acknowledgedUsersCount = 1,
+                        requiredAckUsersCount = 1,
+                        hasCurrentUserAcknowledged = true,
+                        areAllConnectedUsersFinishedCurrentSolve = false,
+                        hasStaleUsers = false,
+                        isAdminStaleOrAbsent = false,
+                        connectedUsers = listOf(RoomParticipant("uid-admin", "Admin", isAdmin = true)),
+                        allParticipantNames = mapOf("uid-admin" to "Admin"),
+                        usersLimit = 10
+                    )
+                ),
+                status = SyncStatus.Synced
+            )
+        )
+        assertEquals(SyncStatusUi.Hidden, viewModel.uiState.value.syncStatusUi)
         viewModel.leaveRoom()
     }
 }
