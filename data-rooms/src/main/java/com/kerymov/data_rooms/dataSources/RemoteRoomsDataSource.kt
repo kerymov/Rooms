@@ -3,10 +3,11 @@ package com.kerymov.data_rooms.dataSources
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
+import com.kerymov.data_core.firestore.FirestoreSnapshot
+import com.kerymov.data_core.firestore.getFromServer
+import com.kerymov.data_core.firestore.observeSnapshots
 import com.kerymov.data_rooms.models.RoomFirestoreDto
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
 import javax.inject.Inject
 
@@ -24,23 +25,23 @@ class RemoteRoomsDataSource @Inject constructor(
     private val roomNamesCollection
         get() = firestore.collection(ROOM_NAMES_COLLECTION)
 
-    fun observeRooms(): Flow<List<RoomFirestoreDto>> = callbackFlow {
-        val registration = roomsCollection
-            .orderBy(FIELD_CREATED_AT, Query.Direction.DESCENDING)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    close(error)
-                    return@addSnapshotListener
-                }
+    private val orderedRoomsQuery
+        get() = roomsCollection.orderBy(FIELD_CREATED_AT, Query.Direction.DESCENDING)
 
-                val rooms = snapshot?.documents?.mapNotNull { doc ->
-                    doc.toObject(RoomFirestoreDto::class.java)?.copy(id = doc.id)
-                }.orEmpty()
-
-                trySend(rooms)
+    fun observeRooms(): Flow<FirestoreSnapshot<List<RoomFirestoreDto>>> {
+        return orderedRoomsQuery.observeSnapshots { snapshot ->
+            snapshot.documents.mapNotNull { doc ->
+                doc.toObject(RoomFirestoreDto::class.java)?.copy(id = doc.id)
             }
+        }
+    }
 
-        awaitClose { registration.remove() }
+    suspend fun fetchRoomsFromServer(): List<RoomFirestoreDto> {
+        return orderedRoomsQuery.getFromServer { snapshot ->
+            snapshot.documents.mapNotNull { doc ->
+                doc.toObject(RoomFirestoreDto::class.java)?.copy(id = doc.id)
+            }
+        }
     }
 
     suspend fun createRoom(room: RoomFirestoreDto): RoomFirestoreDto {

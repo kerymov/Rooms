@@ -47,7 +47,6 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -57,7 +56,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,10 +63,13 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kerymov.ui_common_speedcubing.models.EventUi
 import com.kerymov.ui_core.R
 import com.kerymov.ui_core.components.CircularLoadingIndicator
 import com.kerymov.ui_core.components.ErrorCard
+import com.kerymov.ui_core.components.OfflineEmptyState
 import com.kerymov.ui_core.components.TopAppBarInteractionItem
 import com.kerymov.ui_core.components.TopAppBarItem
 import com.kerymov.ui_core.components.TopBar
@@ -104,7 +105,7 @@ fun RoomsScreen(
     var isDeleteRoomSheetOpen by rememberSaveable { mutableStateOf(false) }
     val deleteRoomSheetState = rememberModalBottomSheetState()
 
-    val roomsUiState by roomsViewModel.uiState.collectAsState()
+    val roomsUiState by roomsViewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val topAppBarScrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
@@ -146,6 +147,7 @@ fun RoomsScreen(
                     )
                 ),
                 scrollBehaviour = topAppBarScrollBehavior,
+                syncStatus = roomsUiState.syncStatusUi,
                 modifier = Modifier.fillMaxWidth()
             )
         },
@@ -156,7 +158,7 @@ fun RoomsScreen(
     ) { contentPadding ->
         PullToRefreshBox(
             isRefreshing = roomsUiState.loadingState == LoadingState.REFRESHING,
-            onRefresh = { roomsViewModel.getRooms(isRefreshing = true) },
+            onRefresh = { roomsViewModel.refreshRooms() },
             state = pullToRefreshState,
             contentAlignment = Alignment.TopCenter,
             indicator = {
@@ -172,35 +174,40 @@ fun RoomsScreen(
                 .padding(contentPadding)
                 .fillMaxSize()
         ) {
-            when (val roomsStatus = roomsUiState.roomsStatus) {
-                is RoomsStatus.Success -> {
-                    Content(
-                        rooms = roomsStatus.rooms,
-                        onItemClick = { id, name, isOpen ->
-                            if (isOpen) {
-                                roomsViewModel.loginRoom(roomId = id, password = null)
-                            } else {
-                                roomIdToLogin = id
-                                roomNameToLogin = name
-                                roomPasswordToLogin = ""
-                                shouldShowLoginDialog = true
-                            }
-                        },
-                        onLongItemClick = { itemId ->
-                            isDeleteRoomSheetOpen = true
-                            roomIdToDelete = itemId
-                        },
-                        onCreateNewRoomClick = { roomsViewModel.toggleCreateRoomBottomSheet(isOpen = true) },
-                        topAppBarScrollBehavior = topAppBarScrollBehavior
-                    )
+            if (roomsUiState.isEmptyOfflineCache) {
+                OfflineEmptyState()
+            } else {
+                when (val roomsStatus = roomsUiState.roomsStatus) {
+                    is RoomsStatus.Success -> {
+                        Content(
+                            rooms = roomsStatus.rooms,
+                            onItemClick = { id, name, isOpen ->
+                                if (isOpen) {
+                                    roomsViewModel.loginRoom(roomId = id, password = null)
+                                } else {
+                                    roomIdToLogin = id
+                                    roomNameToLogin = name
+                                    roomPasswordToLogin = ""
+                                    shouldShowLoginDialog = true
+                                }
+                            },
+                            onLongItemClick = { itemId ->
+                                isDeleteRoomSheetOpen = true
+                                roomIdToDelete = itemId
+                            },
+                            onCreateNewRoomClick = { roomsViewModel.toggleCreateRoomBottomSheet(isOpen = true) },
+                            topAppBarScrollBehavior = topAppBarScrollBehavior
+                        )
+                    }
+                    is RoomsStatus.Failure -> {
+                        val prefix = roomsStatus.error.code?.let { "$it: " }.orEmpty()
+                        ErrorView(
+                            errorMessage = prefix + roomsStatus.error.message,
+                            onTryAgainClick = { roomsViewModel.getRooms() }
+                        )
+                    }
+                    RoomsStatus.None -> Unit
                 }
-                is RoomsStatus.Failure -> {
-                    ErrorView(
-                        errorMessage = "${roomsStatus.error.code}: " + roomsStatus.error.message,
-                        onTryAgainClick = { roomsViewModel.getRooms() }
-                    )
-                }
-                RoomsStatus.None -> Unit
             }
 
             if (roomsUiState.loadingState == LoadingState.LOADING) {

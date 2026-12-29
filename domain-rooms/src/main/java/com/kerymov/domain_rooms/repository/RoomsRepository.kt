@@ -1,5 +1,6 @@
 package com.kerymov.domain_rooms.repository
 
+import com.kerymov.domain_core.sync.SyncedData
 import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_rooms.models.Room
 import com.kerymov.domain_rooms.models.RoomDetails
@@ -8,7 +9,9 @@ import kotlinx.coroutines.flow.Flow
 
 interface RoomsRepository {
 
-    val allRooms: Flow<BaseResult<List<Room>>>
+    val allRooms: Flow<SyncedData<List<Room>>>
+
+    suspend fun refreshRooms(): BaseResult<Unit>
 
     suspend fun createRoom(
         name: String,
