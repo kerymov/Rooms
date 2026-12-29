@@ -8,11 +8,11 @@ import com.kerymov.domain_rooms.models.Room
 import com.kerymov.domain_rooms.models.RoomDetails
 import com.kerymov.domain_rooms.models.RoomSettings
 
-private const val STALE_USER_THRESHOLD_MS = 90_000L
+private const val STALE_USER_THRESHOLD_MS = 150_000L
 
 fun RoomFirestoreDto.toDomainRoom(nowMillis: Long = System.currentTimeMillis()): Room {
     val activeCount = if (this.connectedUsers.isNotEmpty()) {
-        this.connectedUsers.values.count { it.isActive(nowMillis) }
+        this.connectedUsers.entries.count { (uid, user) -> uid.isNotBlank() && user.isActive(nowMillis) }
     } else {
         this.connectedUsersCount
     }
