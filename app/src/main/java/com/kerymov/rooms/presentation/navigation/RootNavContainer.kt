@@ -8,7 +8,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.contentColorFor
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.vectorResource
@@ -39,6 +41,8 @@ import com.kerymov.ui_room.viewModels.RoomViewModel
 import com.kerymov.ui_rooms.screens.RoomsScreen
 import com.kerymov.ui_rooms.viewModels.RoomsViewModel
 import kotlinx.serialization.json.Json
+
+private val roomDetailsJson = Json { ignoreUnknownKeys = true }
 
 @Composable
 fun RootNavContainer(
@@ -179,9 +183,17 @@ fun RootNavContainer(
             navigation<Room>(startDestination = Room.RoomMain()) {
                 composable<Room.RoomMain> { backStackEntry ->
                     val room: Room.RoomMain = backStackEntry.toRoute()
-                    val roomDetails = room.details?.let { Json.decodeFromString<RoomDetailsUi>(it) }
+                    val roomDetails = remember(room.details) {
+                        room.details?.let { raw ->
+                            runCatching { roomDetailsJson.decodeFromString<RoomDetailsUi>(raw) }.getOrNull()
+                        }
+                    }
 
-                    roomDetails?.let { details ->
+                    if (roomDetails == null) {
+                        LaunchedEffect(Unit) {
+                            navController.popBackStack()
+                        }
+                    } else {
                         val viewModel = hiltViewModel<RoomViewModel, RoomViewModel.Factory>(
                             creationCallback = { factory -> factory.create(roomDetails = roomDetails) }
                         )

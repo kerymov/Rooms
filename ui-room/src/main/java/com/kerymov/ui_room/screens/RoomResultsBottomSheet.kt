@@ -32,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.contentColorFor
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -116,17 +117,45 @@ fun LazyTable(
         .padding(horizontal = 4.dp)
         .width(96.dp)
 
-    val reversedSolves = solves.sortedByDescending { it.solveNumber }
-    val tableData = reversedSolves.map { solve ->
-        participants.map { (uid, username) ->
-            solve.results.find { result ->
-                if (uid.isNotBlank() && result.userUid.isNotBlank()) {
-                    result.userUid == uid
+    val (reversedSolves, tableData, resultsByParticipant) = remember(solves, participants) {
+        val ascendingSolves = solves.sortedBy { it.solveNumber }
+        val descendingSolves = ascendingSolves.asReversed()
+        val computedTableData = descendingSolves.map { solve ->
+            val byUid = HashMap<String, ResultUi>(solve.results.size)
+            val byName = HashMap<String, ResultUi>(solve.results.size)
+            val legacyByName = HashMap<String, ResultUi>()
+            solve.results.forEach { result ->
+                if (result.userUid.isNotBlank()) {
+                    byUid[result.userUid] = result
+                } else if (result.userName.isNotBlank()) {
+                    legacyByName[result.userName] = result
+                }
+                if (result.userName.isNotBlank()) {
+                    byName[result.userName] = result
+                }
+            }
+            participants.map { (uid, username) ->
+                if (uid.isNotBlank()) {
+                    byUid[uid] ?: legacyByName[username]
                 } else {
-                    result.userName == username
+                    byName[username]
                 }
             }
         }
+        val groupedResults = HashMap<String, List<ResultUi>>(participants.size)
+        participants.forEach { (uid, username) ->
+            val key = uid.ifBlank { username }
+            groupedResults[key] = ascendingSolves.flatMap { solve ->
+                solve.results.filter { result ->
+                    if (uid.isNotBlank() && result.userUid.isNotBlank()) {
+                        result.userUid == uid
+                    } else {
+                        result.userName == username
+                    }
+                }
+            }
+        }
+        Triple(descendingSolves, computedTableData, groupedResults)
     }
 
     val horizontalScrollState = rememberScrollState()
@@ -141,15 +170,8 @@ fun LazyTable(
             items = participants,
             key = { (uid, username) -> uid.ifBlank { username } }
         ) { (uid, username) ->
-            val userResults = solves.sortedBy { it.solveNumber }.flatMap { solve ->
-                solve.results.filter { result ->
-                    if (uid.isNotBlank() && result.userUid.isNotBlank()) {
-                        result.userUid == uid
-                    } else {
-                        result.userName == username
-                    }
-                }
-            }
+            val key = uid.ifBlank { username }
+            val userResults = resultsByParticipant[key].orEmpty()
             UserStatistics(username = username, results = userResults)
         }
     }
@@ -288,11 +310,12 @@ private fun UserStatistics(
             .padding(8.dp)
             .fillMaxWidth()
     ) {
-        val resultsInfo = results.map {
-            ResultInfo(time = it.time, isDnf = it.penalty == PenaltyUi.DNF)
+        val statistic = remember(results) {
+            val resultsInfo = results.map {
+                ResultInfo(time = it.time, isDnf = it.penalty == PenaltyUi.DNF)
+            }
+            StatisticManager.getStatistic(resultsInfo)
         }
-
-        val statistic = StatisticManager.getStatistic(resultsInfo)
         val defaultRowModifier = Modifier.weight(1f)
         Row(
             verticalAlignment = Alignment.CenterVertically,

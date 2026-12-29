@@ -4,14 +4,14 @@ import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.window.DialogWindowProvider
 
 @Composable
 fun CenterDialogWindow() {
     val view = LocalView.current
-    SideEffect {
+    LaunchedEffect(view) {
         var current: Any? = view
         var provider: DialogWindowProvider? = null
         while (current != null && provider == null) {
@@ -22,11 +22,11 @@ fun CenterDialogWindow() {
             }
         }
 
-        val dialogProvider = provider ?: return@SideEffect
+        val dialogProvider = provider ?: return@LaunchedEffect
         val window = dialogProvider.window
-        window.setGravity(Gravity.CENTER)
         val params = window.attributes
         if (params.gravity != Gravity.CENTER || params.y != 0) {
+            window.setGravity(Gravity.CENTER)
             params.gravity = Gravity.CENTER
             params.y = 0
             window.attributes = params

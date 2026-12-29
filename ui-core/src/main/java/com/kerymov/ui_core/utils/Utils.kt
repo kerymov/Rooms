@@ -83,8 +83,8 @@ fun Modifier.fadingEdge(
             val (start, end) = this.size.getFadeOffsets(side)
 
             val fraction = when (side) {
-                FadeSide.LEFT, FadeSide.RIGHT -> (widthPx / this.size.width * 2).coerceIn(0.001f, 1f)
-                FadeSide.BOTTOM, FadeSide.TOP -> (widthPx / this.size.height * 2).coerceIn(0.001f, 1f)
+                FadeSide.LEFT, FadeSide.RIGHT -> (widthPx / this.size.width).coerceIn(0.001f, 1f)
+                FadeSide.BOTTOM, FadeSide.TOP -> (widthPx / this.size.height).coerceIn(0.001f, 1f)
             }
 
             drawRect(

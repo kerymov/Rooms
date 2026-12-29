@@ -4,6 +4,7 @@ import ModeSwitch
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -84,10 +85,10 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.LocalView
@@ -109,6 +110,7 @@ import androidx.constraintlayout.compose.ConstraintLayout
 import androidx.constraintlayout.compose.Dimension
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.kerymov.domain_room.models.RoomDisconnectReason
 import com.kerymov.ui_common_speedcubing.models.EventUi
@@ -140,9 +142,11 @@ import com.kerymov.ui_room.utils.EmptyTextToolbar
 import com.kerymov.ui_room.utils.MAX_TIME_LENGTH
 import com.kerymov.ui_room.utils.RESULT_PLACEHOLDER
 import com.kerymov.ui_room.utils.ResultInfo
+import com.kerymov.ui_room.utils.Statistic
 import com.kerymov.ui_room.utils.StatisticManager
 import com.kerymov.ui_room.utils.TimerRunnerState
 import com.kerymov.ui_room.utils.TimerVisualTransformation
+import com.kerymov.ui_room.utils.formatTimeFromMills
 import com.kerymov.ui_room.utils.resultInWcaNotation
 import com.kerymov.ui_room.utils.toWcaNotation
 import com.kerymov.ui_room.viewModels.RoomUiState
@@ -152,6 +156,12 @@ import com.kerymov.ui_room.viewModels.WaitingStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private enum class TimerVisualState {
+    IDLE,
+    PREPARING,
+    READY
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RoomScreen(
@@ -160,6 +170,7 @@ fun RoomScreen(
     roomViewModel: RoomViewModel = viewModel(),
 ) {
     val roomUiState = roomViewModel.uiState.collectAsState()
+    val liveTimerMillis = roomViewModel.liveTimerMillis.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
     val view = LocalView.current
 
@@ -178,7 +189,7 @@ fun RoomScreen(
         }
     }
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, roomViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> roomViewModel.onAppBackgrounded()
@@ -227,6 +238,28 @@ fun RoomScreen(
     val isReconnecting by remember {
         derivedStateOf { roomUiState.value.isReconnecting }
     }
+
+    val isCurrentUserAdmin by remember {
+        derivedStateOf { roomUiState.value.isCurrentUserAdmin }
+    }
+
+    val isTimerActive by remember {
+        derivedStateOf { roomUiState.value.timerState.runnerState == TimerRunnerState.ACTIVE }
+    }
+
+    val roomDetails by remember {
+        derivedStateOf { roomUiState.value.roomDetails }
+    }
+
+    val errorMessage by remember {
+        derivedStateOf { roomUiState.value.errorMessage }
+    }
+
+    val topBarAlpha = animateFloatAsState(
+        targetValue = if (!isTimerActive) 1f else 0f,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        label = "topBarAlpha"
+    )
 
     val blockingDialogProperties = remember {
         DialogProperties(
@@ -298,28 +331,30 @@ fun RoomScreen(
     }
 
     if (isResultsSheetOpen && disconnectReason == null) {
+        val currentState = roomUiState.value
         RoomResultsBottomSheet(
             sheetState = resultsSheetState,
             onDismissRequest = {
                 roomViewModel.toggleResultsSheet(false)
             },
-            participants = roomUiState.value.resultsParticipants,
-            solves = roomUiState.value.solves,
-            hasMoreHistory = roomUiState.value.hasMoreHistory,
-            isLoadingHistory = roomUiState.value.isLoadingHistory,
+            participants = currentState.resultsParticipants,
+            solves = currentState.solves,
+            hasMoreHistory = currentState.hasMoreHistory,
+            isLoadingHistory = currentState.isLoadingHistory,
             onLoadOlderSolves = roomViewModel::loadOlderSolves,
             modifier = Modifier.fillMaxSize()
         )
     }
 
-    if (isManagementSheetOpen && roomUiState.value.isCurrentUserAdmin && disconnectReason == null) {
+    if (isManagementSheetOpen && isCurrentUserAdmin && disconnectReason == null) {
+        val currentState = roomUiState.value
         RoomManagementBottomSheet(
             sheetState = managementSheetState,
-            roomName = roomUiState.value.roomDetails.name,
-            usersLimit = roomUiState.value.roomDetails.settings.usersLimit,
-            participants = roomUiState.value.connectedParticipants,
-            currentUserUid = roomUiState.value.currentUserUid,
-            isForcingNewRound = roomUiState.value.isForcingNewRound,
+            roomName = roomDetails.name,
+            usersLimit = roomDetails.settings.usersLimit,
+            participants = currentState.connectedParticipants,
+            currentUserUid = currentState.currentUserUid,
+            isForcingNewRound = currentState.isForcingNewRound,
             onForceNewRound = roomViewModel::forceNewRound,
             onTransferAdminRights = roomViewModel::transferAdminRights,
             onRemoveUser = roomViewModel::removeUser,
@@ -330,41 +365,59 @@ fun RoomScreen(
 
     Scaffold(
         topBar = {
-            if (roomUiState.value.timerState.runnerState != TimerRunnerState.ACTIVE) {
-                val actions = buildList {
-                    if (roomUiState.value.isCurrentUserAdmin) {
-                        add(
-                            TopAppBarInteractionItem(
-                                icon = Icons.Rounded.ManageAccounts,
-                                onClick = {
-                                    roomViewModel.toggleManagementSheet(true)
-                                }
-                            )
-                        )
-                    }
+            val actions = buildList {
+                if (isCurrentUserAdmin) {
                     add(
                         TopAppBarInteractionItem(
-                            icon = Icons.Rounded.Timeline,
+                            icon = Icons.Rounded.ManageAccounts,
                             onClick = {
-                                roomViewModel.toggleResultsSheet(true)
+                                if (!isTimerActive) {
+                                    roomViewModel.toggleManagementSheet(true)
+                                }
                             }
                         )
                     )
                 }
+                add(
+                    TopAppBarInteractionItem(
+                        icon = Icons.Rounded.Timeline,
+                        onClick = {
+                            if (!isTimerActive) {
+                                roomViewModel.toggleResultsSheet(true)
+                            }
+                        }
+                    )
+                )
+            }
 
+            Box(modifier = Modifier.fillMaxWidth()) {
                 TopBar(
                     item = TopAppBarItem(
-                        title = "${roomUiState.value.roomDetails.name} - ${roomUiState.value.roomDetails.settings.event.shortName}",
+                        title = "${roomDetails.name} - ${roomDetails.settings.event.shortName}",
                         navigationItem = TopAppBarInteractionItem(
                             icon = Icons.AutoMirrored.Rounded.ExitToApp,
                             onClick = {
-                                roomViewModel.toggleExitConfirmationDialog(true)
+                                if (!isTimerActive) {
+                                    roomViewModel.toggleExitConfirmationDialog(true)
+                                }
                             }
                         ),
                         actions = actions,
                     ),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer { alpha = topBarAlpha.value }
                 )
+
+                if (isTimerActive) {
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .pointerInput(Unit) {
+                                detectTapGestures(onTap = { roomViewModel.stopTimer() })
+                            }
+                    )
+                }
             }
         },
         contentWindowInsets = WindowInsets(0.dp),
@@ -380,6 +433,7 @@ fun RoomScreen(
         ) {
             Content(
                 state = roomUiState,
+                liveTimerMillis = liveTimerMillis,
                 onTimerStart = roomViewModel::startTimer,
                 onTimerStop = roomViewModel::stopTimer,
                 onTimerReset = roomViewModel::resetTimer,
@@ -393,7 +447,7 @@ fun RoomScreen(
                 modifier = Modifier.fillMaxSize()
             )
 
-            roomUiState.value.errorMessage?.let { message ->
+            errorMessage?.let { message ->
                 ErrorCard(
                     text = message,
                     modifier = Modifier
@@ -409,6 +463,7 @@ fun RoomScreen(
 @Composable
 private fun Content(
     state: State<RoomUiState>,
+    liveTimerMillis: State<Long> = remember { mutableStateOf(0L) },
     onTimerStart: () -> Unit,
     onTimerStop: () -> Unit,
     onTimerReset: () -> Unit,
@@ -421,49 +476,73 @@ private fun Content(
     onToggleActionButtonsVisibility: (isVisible: Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val visibilityEnterTransition = fadeIn(
-        animationSpec = spring(stiffness = Spring.StiffnessMedium),
-    )
-    val visibilityExitTransition = fadeOut(
-        animationSpec = spring(stiffness = Spring.StiffnessMedium)
-    )
+    val visibilityEnterTransition = remember {
+        fadeIn(animationSpec = spring(stiffness = Spring.StiffnessMedium))
+    }
+    val visibilityExitTransition = remember {
+        fadeOut(animationSpec = spring(stiffness = Spring.StiffnessMedium))
+    }
 
     val defaultTimerColor = MaterialTheme.colorScheme.onBackground
     val preparationColor = Color.Red
     val readyTimerColor = Color.Green
     val disabledTimerColor = MaterialTheme.colorScheme.onBackground.copy(0.5f)
-    val timerColor = remember { mutableStateOf(defaultTimerColor) }
+    val timerVisualState = remember { mutableStateOf(TimerVisualState.IDLE) }
 
+    val uiState = state.value
     val timerFormattedTime = remember {
         derivedStateOf { state.value.timerState.formattedTime }
     }
     val timerPenalty = remember {
         derivedStateOf { state.value.timerState.penalty }
     }
-    val isTimerEnabled by remember {
+    val timerRunnerState = uiState.timerState.runnerState
+    val disconnectReason = uiState.disconnectReason
+    val isWaitingForNewScramble = uiState.isWaitingForNewScramble
+    val waitingStatus = uiState.waitingStatus
+    val isActionButtonsVisible = uiState.isActionButtonsVisible
+    val isCurrentRoundReady = uiState.isCurrentRoundReady
+    val currentSolve = uiState.currentSolve
+    val solves = uiState.solves
+    val currentUserUid = uiState.currentUserUid
+    val acknowledgedUsersCount = uiState.acknowledgedUsersCount
+    val requiredAckUsersCount = uiState.requiredAckUsersCount
+    val timerMode = uiState.timerMode
+    val typingState = uiState.typingState
+
+    val isTimerActive = timerRunnerState == TimerRunnerState.ACTIVE
+    val isTimerEnabled = disconnectReason == null &&
+        !isWaitingForNewScramble &&
+        timerRunnerState != TimerRunnerState.STOPPED
+    val isTypingEditing = timerMode == TimerMode.TYPING && typingState.isInEditingMode
+
+    val timerTextColorState = remember(defaultTimerColor, disabledTimerColor, isWaitingForNewScramble) {
         derivedStateOf {
-            state.value.disconnectReason == null &&
-                !state.value.isWaitingForNewScramble &&
-                state.value.timerState.runnerState != TimerRunnerState.STOPPED
+            if (isWaitingForNewScramble) {
+                disabledTimerColor
+            } else {
+                when (timerVisualState.value) {
+                    TimerVisualState.IDLE -> defaultTimerColor
+                    TimerVisualState.PREPARING -> preparationColor
+                    TimerVisualState.READY -> readyTimerColor
+                }
+            }
         }
     }
-    val isTimerActive by remember {
-        derivedStateOf {
-            state.value.timerState.runnerState == TimerRunnerState.ACTIVE
-        }
-    }
-    val timerMode by remember {
-        derivedStateOf { state.value.timerMode }
-    }
+
+    val chromeAlpha = animateFloatAsState(
+        targetValue = if (!isTimerActive) 1f else 0f,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        label = "chromeAlpha"
+    )
+    val bottomToolbarAlpha = animateFloatAsState(
+        targetValue = if (!isTimerActive && !isTypingEditing) 1f else 0f,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        label = "bottomToolbarAlpha"
+    )
+
     var isTimerPressed by rememberSaveable { mutableStateOf(false) }
     val timerPreparationCoroutineScope = rememberCoroutineScope()
-
-    val typingState = remember {
-        derivedStateOf { state.value.typingState }
-    }
-    val isTypingEditing by remember {
-        derivedStateOf { timerMode == TimerMode.TYPING && typingState.value.isInEditingMode }
-    }
     val density = LocalDensity.current
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     val navBarBottomPx = WindowInsets.navigationBars.getBottom(density)
@@ -474,6 +553,28 @@ private fun Content(
 
     val resultsListState = rememberLazyListState()
 
+    val localUser = LocalUser.current
+    val effectiveUserUid = currentUserUid.ifBlank { localUser?.uid.orEmpty() }
+    val localUsername = localUser?.username
+
+    val userStatistic = remember(solves, effectiveUserUid, localUsername) {
+        val resultsInfo = solves.flatMap { solve ->
+            solve.results.mapNotNull { result ->
+                val matchesUser = if (effectiveUserUid.isNotBlank() && result.userUid.isNotBlank()) {
+                    result.userUid == effectiveUserUid
+                } else {
+                    result.userName == localUsername
+                }
+                if (matchesUser) {
+                    ResultInfo(time = result.time, isDnf = result.penalty == PenaltyUi.DNF)
+                } else {
+                    null
+                }
+            }
+        }
+        StatisticManager.getStatistic(resultsInfo)
+    }
+
     BoxWithConstraints(
         modifier = modifier
             .background(MaterialTheme.colorScheme.background)
@@ -481,7 +582,7 @@ private fun Content(
                 isTimerEnabled,
                 isTimerActive,
                 timerMode,
-                typingState
+                typingState.isInEditingMode
             ) {
                 if (!isTimerEnabled) return@pointerInput
 
@@ -490,13 +591,13 @@ private fun Content(
                         if (isTimerActive || timerMode == TimerMode.TYPING) return@detectTapGestures
 
                         isTimerPressed = true
-                        timerColor.value = preparationColor
+                        timerVisualState.value = TimerVisualState.PREPARING
                         val pressStartTime = System.currentTimeMillis()
 
                         val preparationJob = timerPreparationCoroutineScope.launch {
                             delay(500)
                             if (isTimerPressed) {
-                                timerColor.value = readyTimerColor
+                                timerVisualState.value = TimerVisualState.READY
                             }
                         }
 
@@ -504,7 +605,7 @@ private fun Content(
                             awaitRelease()
 
                             isTimerPressed = false
-                            timerColor.value = defaultTimerColor
+                            timerVisualState.value = TimerVisualState.IDLE
                             preparationJob.cancel()
 
                             val pressingDuration = System.currentTimeMillis() - pressStartTime
@@ -514,7 +615,7 @@ private fun Content(
                             }
                         } catch (_: Exception) {
                             isTimerPressed = false
-                            timerColor.value = defaultTimerColor
+                            timerVisualState.value = TimerVisualState.IDLE
                             onTimerReset()
                             preparationJob.cancel()
                         }
@@ -528,7 +629,7 @@ private fun Content(
                             }
 
                             TimerMode.TYPING -> {
-                                onToggleTypingEditingMode(!typingState.value.isInEditingMode)
+                                onToggleTypingEditingMode(!typingState.isInEditingMode)
                             }
                         }
                     },
@@ -537,24 +638,28 @@ private fun Content(
             .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp)
     ) {
         LaunchedEffect(
-            state.value.timerState.runnerState,
-            state.value.typingState.isInEditingMode,
-            state.value.typingState.inputTimeText,
-            state.value.isWaitingForNewScramble,
-            state.value.disconnectReason,
+            timerRunnerState,
+            typingState.isInEditingMode,
+            typingState.inputTimeText,
+            isWaitingForNewScramble,
+            disconnectReason,
             timerMode
         ) {
-            val shouldShowButtons = state.value.disconnectReason == null &&
-                !state.value.isWaitingForNewScramble && when (timerMode) {
-                TimerMode.TIMER -> state.value.timerState.runnerState == TimerRunnerState.STOPPED
-                TimerMode.TYPING -> !typingState.value.isInEditingMode && typingState.value.inputTimeText.isNotBlank()
+            val shouldShowButtons = disconnectReason == null &&
+                !isWaitingForNewScramble && when (timerMode) {
+                TimerMode.TIMER -> timerRunnerState == TimerRunnerState.STOPPED
+                TimerMode.TYPING -> !typingState.isInEditingMode && typingState.inputTimeText.isNotBlank()
             }
             onToggleActionButtonsVisibility(shouldShowButtons)
         }
 
         val solveViewHeight = 64.dp
         val spaceBelowCenteredSolve = ((maxHeight - solveViewHeight) / 2).coerceAtLeast(0.dp)
-        val keyboardOverlapShift = (imeAboveNavBarDp + 16.dp - spaceBelowCenteredSolve).coerceAtLeast(0.dp)
+        val keyboardOverlapShift = if (timerMode == TimerMode.TYPING) {
+            (imeAboveNavBarDp + 16.dp - spaceBelowCenteredSolve).coerceIn(0.dp, spaceBelowCenteredSolve)
+        } else {
+            0.dp
+        }
 
         ConstraintLayout(
             modifier = Modifier.fillMaxSize()
@@ -567,10 +672,9 @@ private fun Content(
                 bottomToolbar,
             ) = createRefs()
 
-            AnimatedVisibility(
-                visible = !isTimerActive,
-                enter = visibilityEnterTransition,
-                exit = visibilityExitTransition,
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .constrainAs(topToolbar) {
                         top.linkTo(parent.top)
@@ -578,52 +682,44 @@ private fun Content(
                         end.linkTo(parent.end)
                         width = Dimension.fillToConstraints
                     }
+                    .graphicsLayer { alpha = chromeAlpha.value }
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    ModeSwitch(
-                        checked = timerMode == TimerMode.TYPING,
-                        onCheckedChange = {
-                            val mode = if (timerMode == TimerMode.TYPING) {
-                                TimerMode.TIMER
-                            } else {
-                                TimerMode.TYPING
-                            }
-                            onToggleTimerMode(mode)
-                        },
-                        leftIcon = IconSource.Vector(Icons.Rounded.Timer),
-                        rightIcon = IconSource.Vector(Icons.Rounded.Keyboard),
-                        leftContentDescription = "Timer Mode",
-                        rightContentDescription = "Manual Mode",
-                        enabled = state.value.disconnectReason == null && !isTimerActive && !typingState.value.isInEditingMode,
-                        modifier = Modifier.height(48.dp)
-                    )
+                ModeSwitch(
+                    checked = timerMode == TimerMode.TYPING,
+                    onCheckedChange = {
+                        val mode = if (timerMode == TimerMode.TYPING) {
+                            TimerMode.TIMER
+                        } else {
+                            TimerMode.TYPING
+                        }
+                        onToggleTimerMode(mode)
+                    },
+                    leftIcon = IconSource.Vector(Icons.Rounded.Timer),
+                    rightIcon = IconSource.Vector(Icons.Rounded.Keyboard),
+                    leftContentDescription = "Timer Mode",
+                    rightContentDescription = "Manual Mode",
+                    enabled = disconnectReason == null && !isTimerActive && !typingState.isInEditingMode,
+                    modifier = Modifier.height(48.dp)
+                )
 
-                    val participants = remember {
-                        derivedStateOf { state.value.connectedParticipants }
-                    }
-                    val currentSolveResults = remember {
-                        derivedStateOf { state.value.currentSolve?.results }
-                    }
-
-                    CurrentSolveResults(
-                        participants = participants.value,
-                        results = currentSolveResults.value ?: emptyList(),
-                        listState = resultsListState,
-                        onShowResultsClick = { onShowResultsClick(true) },
-                        modifier = Modifier
-                            .height(48.dp)
-                            .weight(1f)
-                    )
-                }
+                CurrentSolveResults(
+                    participants = uiState.connectedParticipants,
+                    results = currentSolve?.results ?: emptyList(),
+                    listState = resultsListState,
+                    enabled = !isTimerActive,
+                    onShowResultsClick = { onShowResultsClick(true) },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .weight(1f)
+                )
             }
 
-            AnimatedVisibility(
-                visible = !isTimerActive,
-                enter = visibilityEnterTransition,
-                exit = visibilityExitTransition,
+            ScrambleView(
+                scramble = currentSolve?.scramble,
+                waitingStatus = waitingStatus,
+                acknowledgedUsersCount = acknowledgedUsersCount,
+                requiredAckUsersCount = requiredAckUsersCount,
+                scrollEnabled = !isTimerActive,
                 modifier = Modifier
                     .constrainAs(scrambleView) {
                         top.linkTo(topToolbar.bottom, margin = 8.dp)
@@ -633,15 +729,8 @@ private fun Content(
                         width = Dimension.fillToConstraints
                         height = Dimension.fillToConstraints
                     }
-            ) {
-                ScrambleView(
-                    scramble = state.value.currentSolve?.scramble,
-                    waitingStatus = state.value.waitingStatus,
-                    acknowledgedUsersCount = state.value.acknowledgedUsersCount,
-                    requiredAckUsersCount = state.value.requiredAckUsersCount,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
+                    .graphicsLayer { alpha = chromeAlpha.value }
+            )
 
             // Fixed 64.dp container height across both Timer and Manual modes prevents vertical shift of ScrambleView.
             // When the soft keyboard approaches/overlaps the centered input, lift it just enough to keep 16.dp clearance.
@@ -659,16 +748,18 @@ private fun Content(
             ) {
                 when (timerMode) {
                     TimerMode.TIMER -> TimerSolveView(
+                        isTimerActive = isTimerActive,
+                        liveTimerMillis = liveTimerMillis,
                         formattedTime = timerFormattedTime,
                         penalty = timerPenalty,
-                        textColor = if (!state.value.isWaitingForNewScramble) timerColor.value else disabledTimerColor,
+                        textColor = timerTextColorState,
                         modifier = Modifier.fillMaxSize()
                     )
 
                     TimerMode.TYPING -> {
-                        LaunchedEffect(typingState.value.isInEditingMode) {
+                        LaunchedEffect(typingState.isInEditingMode) {
                             keyboard?.let {
-                                if (typingState.value.isInEditingMode) {
+                                if (typingState.isInEditingMode) {
                                     focusRequester.requestFocus()
                                     focusRequester.captureFocus()
                                     it.show()
@@ -680,21 +771,21 @@ private fun Content(
                         }
 
                         TypingSolveView(
-                            formattedTime = typingState.value.formattedTime,
-                            rawInputTime = typingState.value.inputTimeText,
+                            formattedTime = typingState.formattedTime,
+                            rawInputTime = typingState.inputTimeText,
                             onTimeChange = {
                                 val newText = it.filter { symbol -> symbol.isDigit() }
                                 if (newText.length <= MAX_TIME_LENGTH) onTypingTimeTextChange(it)
                             },
-                            isEditing = typingState.value.isInEditingMode,
+                            isEditing = typingState.isInEditingMode,
                             onDone = {
                                 onToggleTypingEditingMode(false)
                             },
-                            penalty = typingState.value.penalty,
-                            textColor = if (state.value.isWaitingForNewScramble || (!typingState.value.isInEditingMode && typingState.value.inputTimeText.isBlank())) {
+                            penalty = typingState.penalty,
+                            textColor = if (isWaitingForNewScramble || (!typingState.isInEditingMode && typingState.inputTimeText.isBlank())) {
                                 disabledTimerColor
                             } else {
-                                timerColor.value
+                                defaultTimerColor
                             },
                             focusManager = focusManager,
                             modifier = Modifier.focusRequester(focusRequester)
@@ -704,7 +795,7 @@ private fun Content(
             }
 
             AnimatedVisibility(
-                visible = state.value.isActionButtonsVisible,
+                visible = isActionButtonsVisible,
                 enter = visibilityEnterTransition,
                 exit = visibilityExitTransition,
                 modifier = Modifier
@@ -719,8 +810,8 @@ private fun Content(
             ) {
                 SolveManagementButtons(
                     penalty = when (timerMode) {
-                        TimerMode.TIMER -> state.value.timerState.penalty
-                        TimerMode.TYPING -> typingState.value.penalty
+                        TimerMode.TIMER -> timerPenalty.value
+                        TimerMode.TYPING -> typingState.penalty
                     },
                     onPenaltyChange = { penalty ->
                         onUpdatePenalty(penalty)
@@ -731,61 +822,46 @@ private fun Content(
                 )
             }
 
-            AnimatedVisibility(
-                visible = !isTimerActive && !isTypingEditing,
-                enter = visibilityEnterTransition,
-                exit = visibilityExitTransition,
-                modifier = Modifier.constrainAs(bottomToolbar) {
-                    top.linkTo(currentSolveView.bottom)
-                    bottom.linkTo(parent.bottom)
-                    start.linkTo(parent.start)
-                    end.linkTo(parent.end)
-                    width = Dimension.fillToConstraints
-                    verticalBias = 1f
-                }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                modifier = Modifier
+                    .height(IntrinsicSize.Min)
+                    .constrainAs(bottomToolbar) {
+                        top.linkTo(currentSolveView.bottom)
+                        bottom.linkTo(parent.bottom)
+                        start.linkTo(parent.start)
+                        end.linkTo(parent.end)
+                        width = Dimension.fillToConstraints
+                        verticalBias = 1f
+                    }
+                    .graphicsLayer { alpha = bottomToolbarAlpha.value }
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
-                    modifier = Modifier.height(IntrinsicSize.Min)
+                InfoCard(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .weight(1f)
                 ) {
-                    InfoCard(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .weight(1f)
-                    ) {
-                        val visibleSvg = if (state.value.isCurrentRoundReady) {
-                            state.value.currentSolve?.scramble?.imageSvg
-                        } else {
-                            null
-                        }
-
-                        ScrambleImage(
-                            svg = visibleSvg,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                    val visibleSvg = if (isCurrentRoundReady) {
+                        currentSolve?.scramble?.imageSvg
+                    } else {
+                        null
                     }
 
-                    InfoCard(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .weight(1f)
-                    ) {
-                        val localUser = LocalUser.current
-                        val currentUserUid = state.value.currentUserUid.ifBlank { localUser?.uid.orEmpty() }
+                    ScrambleImage(
+                        svg = visibleSvg,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
 
-                        UserStatistics(
-                            results = state.value.solves.flatMap { solve ->
-                                solve.results.filter { result ->
-                                    if (currentUserUid.isNotBlank() && result.userUid.isNotBlank()) {
-                                        result.userUid == currentUserUid
-                                    } else {
-                                        result.userName == localUser?.username
-                                    }
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
+                InfoCard(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .weight(1f)
+                ) {
+                    UserStatistics(
+                        statistic = userStatistic,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
         }
@@ -794,10 +870,12 @@ private fun Content(
 
 @Composable
 private fun TimerSolveView(
+    isTimerActive: Boolean,
+    liveTimerMillis: State<Long>,
     formattedTime: State<String>,
     penalty: State<PenaltyUi>,
+    textColor: State<Color>,
     modifier: Modifier = Modifier,
-    textColor: Color = MaterialTheme.colorScheme.onBackground,
     textStyle: TextStyle = MaterialTheme.typography.displayMedium
 ) {
     val textMeasurer = rememberTextMeasurer()
@@ -805,11 +883,17 @@ private fun TimerSolveView(
     Box(
         modifier = modifier
             .drawWithCache {
+                val timeText = if (isTimerActive) {
+                    liveTimerMillis.value.formatTimeFromMills()
+                } else {
+                    formattedTime.value
+                }
                 val timeWithPenalty = when (penalty.value) {
                     PenaltyUi.DNF -> "DNF"
-                    PenaltyUi.PLUS_TWO -> "${formattedTime.value}+"
-                    PenaltyUi.NO_PENALTY -> formattedTime.value
+                    PenaltyUi.PLUS_TWO -> "$timeText+"
+                    PenaltyUi.NO_PENALTY -> timeText
                 }
+                val currentTextColor = textColor.value
 
                 val textResult = textMeasurer.measure(
                     text = timeWithPenalty,
@@ -822,7 +906,7 @@ private fun TimerSolveView(
                         text = AnnotatedString(
                             text = timeWithPenalty,
                             spanStyle = SpanStyle(
-                                color = textColor
+                                color = currentTextColor
                             )
                         ),
                         style = textStyle,
@@ -864,9 +948,7 @@ private fun TypingSolveView(
                 keyboardActions = KeyboardActions(
                     onDone = {
                         focusManager.clearFocus()
-                        if (formattedTime.isNotBlank()) {
-                            onDone()
-                        }
+                        onDone()
                     }
                 ),
                 readOnly = false,
@@ -900,57 +982,76 @@ private fun CurrentSolveResults(
     participants: List<RoomParticipantUi>,
     results: List<ResultUi>,
     listState: LazyListState,
+    enabled: Boolean,
     onShowResultsClick: () -> Unit,
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(12.dp)
-) = LazyRow(
-    state = listState,
-    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-    horizontalArrangement = Arrangement.spacedBy(6.dp),
-    verticalAlignment = Alignment.CenterVertically,
-    modifier = modifier
-        .clip(shape)
-        .background(color = MaterialTheme.colorScheme.onPrimary)
-        .fadingEdge(
-            FadeSide.LEFT,
-            color = MaterialTheme.colorScheme.onPrimary,
-            width = 16.dp,
-            spec = tween(200),
-            isVisible = listState.canScrollBackward
-        )
-        .fadingEdge(
-            FadeSide.RIGHT,
-            color = MaterialTheme.colorScheme.onPrimary,
-            width = 16.dp,
-            spec = tween(200),
-            isVisible = listState.canScrollForward
-        )
-        .clickable {
-            onShowResultsClick()
-        }
 ) {
-    items(
-        items = participants,
-        key = { it.uid.ifBlank { it.username } }
-    ) { participant ->
-        val result = results.find { res ->
-            if (participant.uid.isNotBlank() && res.userUid.isNotBlank()) {
-                res.userUid == participant.uid
-            } else {
-                res.userName == participant.username
+    val (resultsByUid, resultsByName, legacyResultsByName) = remember(results) {
+        val byUid = HashMap<String, ResultUi>(results.size)
+        val byName = HashMap<String, ResultUi>(results.size)
+        val legacyByName = HashMap<String, ResultUi>()
+        results.forEach { res ->
+            if (res.userUid.isNotBlank()) {
+                byUid[res.userUid] = res
+            } else if (res.userName.isNotBlank()) {
+                legacyByName[res.userName] = res
+            }
+            if (res.userName.isNotBlank()) {
+                byName[res.userName] = res
             }
         }
-        val (time, penalty) = result?.time to result?.penalty
+        Triple(byUid, byName, legacyByName)
+    }
 
-        val formattedResult = time?.let {
-            resultInWcaNotation(it, penalty ?: PenaltyUi.NO_PENALTY)
-        } ?: RESULT_PLACEHOLDER
+    LazyRow(
+        state = listState,
+        userScrollEnabled = enabled,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .clip(shape)
+            .background(color = MaterialTheme.colorScheme.onPrimary)
+            .fadingEdge(
+                FadeSide.LEFT,
+                color = MaterialTheme.colorScheme.onPrimary,
+                width = 16.dp,
+                spec = tween(200),
+                isVisible = listState.canScrollBackward
+            )
+            .fadingEdge(
+                FadeSide.RIGHT,
+                color = MaterialTheme.colorScheme.onPrimary,
+                width = 16.dp,
+                spec = tween(200),
+                isVisible = listState.canScrollForward
+            )
+            .clickable(enabled = enabled) {
+                onShowResultsClick()
+            }
+    ) {
+        items(
+            items = participants,
+            key = { it.uid.ifBlank { it.username } }
+        ) { participant ->
+            val result = if (participant.uid.isNotBlank()) {
+                resultsByUid[participant.uid] ?: legacyResultsByName[participant.username]
+            } else {
+                resultsByName[participant.username]
+            }
+            val (time, penalty) = result?.time to result?.penalty
 
-        ResultPill(
-            username = participant.username,
-            result = formattedResult,
-            isAdmin = participant.isAdmin
-        )
+            val formattedResult = time?.let {
+                resultInWcaNotation(it, penalty ?: PenaltyUi.NO_PENALTY)
+            } ?: RESULT_PLACEHOLDER
+
+            ResultPill(
+                username = participant.username,
+                result = formattedResult,
+                isAdmin = participant.isAdmin
+            )
+        }
     }
 }
 
@@ -1003,6 +1104,7 @@ private fun ScrambleView(
     waitingStatus: WaitingStatus,
     acknowledgedUsersCount: Int,
     requiredAckUsersCount: Int,
+    scrollEnabled: Boolean,
     modifier: Modifier = Modifier,
     contentColor: Color = contentColorFor(backgroundColor = MaterialTheme.colorScheme.background)
 ) {
@@ -1076,7 +1178,7 @@ private fun ScrambleView(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(scrollState)
+                        .verticalScroll(scrollState, enabled = scrollEnabled)
                 ) {
                     Text(
                         text = scrambleText,
@@ -1093,16 +1195,11 @@ private fun ScrambleView(
 
 @Composable
 private fun UserStatistics(
-    results: List<ResultUi>,
+    statistic: Statistic,
     modifier: Modifier = Modifier
 ) = Column(
     modifier = modifier.padding(8.dp)
 ) {
-    val resultsInfo = results.map {
-        ResultInfo(time = it.time, isDnf = it.penalty == PenaltyUi.DNF)
-    }
-
-    val statistic = StatisticManager.getStatistic(resultsInfo)
     val defaultRowModifier = Modifier.weight(1f)
 
     Row(
