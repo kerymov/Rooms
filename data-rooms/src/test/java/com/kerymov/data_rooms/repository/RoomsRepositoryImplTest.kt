@@ -5,8 +5,6 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.kerymov.data_core.firestore.FirestoreSnapshot
 import com.kerymov.data_rooms.dataSources.RemoteRoomsDataSource
 import com.kerymov.data_rooms.dataSources.RoomAlreadyExistsFirestoreException
-import com.kerymov.data_rooms.dataSources.RoomNotFoundFirestoreException
-import com.kerymov.data_rooms.dataSources.UnauthorizedFirestoreException
 import com.kerymov.data_rooms.models.RoomFirestoreDto
 import com.kerymov.data_rooms.models.RoomSettingsFirestoreDto
 import com.kerymov.data_rooms.utils.PasswordHasher
@@ -395,16 +393,5 @@ class RoomsRepositoryImplTest {
         val result = repository.loginRoom("missing", null)
 
         assertEquals(BaseResult.Error(RoomsException.RoomNotFoundException), result)
-    }
-
-    @Test
-    fun `deleteRoom succeeds for admin and maps errors properly`() = runTest {
-        coEvery { remoteDataSource.deleteRoom("room-1", "uid-admin") } returns true
-        coEvery { remoteDataSource.deleteRoom("room-2", "uid-admin") } throws UnauthorizedFirestoreException()
-        coEvery { remoteDataSource.deleteRoom("room-3", "uid-admin") } throws RoomNotFoundFirestoreException()
-
-        assertEquals(BaseResult.Success(true), repository.deleteRoom("room-1"))
-        assertEquals(BaseResult.Error(RoomsException.UnauthorizedRoomActionException), repository.deleteRoom("room-2"))
-        assertEquals(BaseResult.Error(RoomsException.RoomNotFoundException), repository.deleteRoom("room-3"))
     }
 }

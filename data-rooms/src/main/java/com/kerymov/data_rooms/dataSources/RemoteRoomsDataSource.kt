@@ -12,8 +12,6 @@ import kotlinx.coroutines.tasks.await
 import javax.inject.Inject
 
 class RoomAlreadyExistsFirestoreException : Exception("Room with provided name already exists")
-class RoomNotFoundFirestoreException : Exception("Room not found")
-class UnauthorizedFirestoreException : Exception("User is not authorized to perform this action")
 
 class RemoteRoomsDataSource @Inject constructor(
     private val firestore: FirebaseFirestore
@@ -70,30 +68,6 @@ class RemoteRoomsDataSource @Inject constructor(
         val snapshot = roomsCollection.document(roomId).get().await()
         if (!snapshot.exists()) return null
         return snapshot.toObject(RoomFirestoreDto::class.java)?.copy(id = snapshot.id)
-    }
-
-    suspend fun deleteRoom(roomId: String, currentUserUid: String): Boolean {
-        return firestore.runTransaction { transaction ->
-            val roomRef = roomsCollection.document(roomId)
-            val snapshot = transaction.get(roomRef)
-            if (!snapshot.exists()) {
-                throw RoomNotFoundFirestoreException()
-            }
-
-            val room = snapshot.toObject(RoomFirestoreDto::class.java)
-                ?: throw RoomNotFoundFirestoreException()
-
-            if (room.administratorUid != currentUserUid) {
-                throw UnauthorizedFirestoreException()
-            }
-
-            transaction.delete(roomRef)
-            if (room.normalizedNameHash.isNotBlank()) {
-                transaction.delete(roomNamesCollection.document(room.normalizedNameHash))
-            }
-
-            true
-        }.await()
     }
 
     private companion object {

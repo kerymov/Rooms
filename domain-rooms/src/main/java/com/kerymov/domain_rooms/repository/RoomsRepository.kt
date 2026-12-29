@@ -23,6 +23,4 @@ interface RoomsRepository {
         roomId: String,
         password: String?
     ): BaseResult<RoomDetails>
-
-    suspend fun deleteRoom(id: String): BaseResult<Boolean>
 }
