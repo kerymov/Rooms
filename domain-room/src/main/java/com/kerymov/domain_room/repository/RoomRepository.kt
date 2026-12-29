@@ -42,6 +42,8 @@ interface RoomRepository {
 
     suspend fun transferAdminRights(roomId: String, targetUserUid: String): BaseResult<Unit>
 
+    suspend fun deleteRoom(roomId: String): BaseResult<Unit>
+
     suspend fun prewarmNextScramble(event: Event)
 
     suspend fun disconnectActiveRoomIfAny(): BaseResult<Unit>

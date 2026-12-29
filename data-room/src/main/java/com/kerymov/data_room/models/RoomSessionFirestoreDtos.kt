@@ -38,7 +38,8 @@ data class LiveRoomFirestoreDto(
     val participantNames: Map<String, String> = emptyMap(),
     val kickedAt: Map<String, Timestamp> = emptyMap(),
     val currentSolveNumber: Int = 0,
-    val settings: LiveRoomSettingsFirestoreDto = LiveRoomSettingsFirestoreDto()
+    val settings: LiveRoomSettingsFirestoreDto = LiveRoomSettingsFirestoreDto(),
+    val normalizedNameHash: String = ""
 )
 
 @IgnoreExtraProperties

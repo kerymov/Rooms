@@ -533,6 +533,30 @@ class RoomRepositoryImpl(
         }
     }
 
+    override suspend fun deleteRoom(roomId: String): BaseResult<Unit> = withContext(ioDispatcher) {
+        val currentUid = userProvider.userUid.firstOrNull()
+        if (currentUid.isNullOrBlank()) {
+            return@withContext BaseResult.Error(RoomException.UnauthorizedException)
+        }
+
+        sessionMutex.withLock {
+            try {
+                remoteDataSource.deleteRoom(
+                    roomId = roomId,
+                    adminUid = currentUid
+                )
+                if (activeRoomId == roomId) {
+                    activeRoomId = null
+                }
+                BaseResult.Success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                BaseResult.Error(mapException(e))
+            }
+        }
+    }
+
     override suspend fun prewarmNextScramble(event: Event) {
         if (prewarmedScrambles.containsKey(event)) return
 

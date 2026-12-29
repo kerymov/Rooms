@@ -6,6 +6,7 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.kerymov.data_core.firestore.FirestoreSnapshot
 import com.kerymov.data_room.dataSources.NotRoomAdminDataException
 import com.kerymov.data_room.dataSources.RemoteRoomDataSource
+import com.kerymov.data_room.dataSources.RoomNotFoundDataException
 import com.kerymov.data_room.dataSources.UserNotInRoomDataException
 import com.kerymov.data_room.models.ConnectedUserFirestoreDto
 import com.kerymov.data_room.models.LiveRoomFirestoreDto
@@ -670,5 +671,39 @@ class RoomRepositoryImplTest {
             assertEquals(2, roomObserveAttempts)
             awaitComplete()
         }
+    }
+
+    @Test
+    fun `deleteRoom succeeds for admin and clears activeRoomId`() = runTest {
+        coEvery { remoteDataSource.joinRoom("room-1", "uid-1", "Alice", any()) } returns Unit
+        coEvery { remoteDataSource.deleteRoom("room-1", "uid-1") } returns Unit
+
+        assertTrue(repository.joinRoom("room-1") is BaseResult.Success)
+        assertTrue(repository.deleteRoom("room-1") is BaseResult.Success)
+        assertTrue(repository.disconnectActiveRoomIfAny() is BaseResult.Success)
+
+        coVerify(exactly = 1) { remoteDataSource.deleteRoom("room-1", "uid-1") }
+        coVerify(exactly = 0) { remoteDataSource.leaveRoom(any(), any(), any()) }
+    }
+
+    @Test
+    fun `deleteRoom maps data exceptions properly`() = runTest {
+        coEvery { remoteDataSource.deleteRoom("room-1", "uid-1") } throws NotRoomAdminDataException()
+        coEvery { remoteDataSource.deleteRoom("room-2", "uid-1") } throws RoomNotFoundDataException()
+        coEvery { remoteDataSource.deleteRoom("room-3", "uid-1") } throws UserNotInRoomDataException()
+
+        assertEquals(BaseResult.Error(RoomException.NotRoomAdminException), repository.deleteRoom("room-1"))
+        assertEquals(BaseResult.Error(RoomException.RoomNotFoundException), repository.deleteRoom("room-2"))
+        assertEquals(BaseResult.Error(RoomException.UserNotInRoomException), repository.deleteRoom("room-3"))
+    }
+
+    @Test
+    fun `deleteRoom returns UnauthorizedException when user uid is blank`() = runTest {
+        every { userProvider.userUid } returns flowOf("")
+
+        val result = repository.deleteRoom("room-1")
+
+        assertEquals(BaseResult.Error(RoomException.UnauthorizedException), result)
+        coVerify(exactly = 0) { remoteDataSource.deleteRoom(any(), any()) }
     }
 }
