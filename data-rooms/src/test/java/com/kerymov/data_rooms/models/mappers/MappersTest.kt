@@ -1,7 +1,7 @@
 package com.kerymov.data_rooms.models.mappers
 
 import com.google.firebase.Timestamp
-/import com.kerymov.data_rooms.models.ConnectedUserPresenceDto
+import com.kerymov.data_rooms.models.ConnectedUserPresenceDto
 import com.kerymov.data_rooms.models.RoomFirestoreDto
 import com.kerymov.data_rooms.models.RoomSettingsFirestoreDto
 import com.kerymov.domain_common_speedcubing.models.Event
