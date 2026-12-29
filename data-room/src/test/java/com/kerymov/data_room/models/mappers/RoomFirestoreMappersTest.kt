@@ -19,25 +19,31 @@ class RoomFirestoreMappersTest {
     private val nowMillis = 1_700_000_100_000L
 
     @Test
-    fun `filters out users with heartbeat older than 90s and flags hasStaleUsers`() {
+    fun `filters out users with heartbeat older than 150s and flags hasStaleUsers`() {
         val activeUser = ConnectedUserFirestoreDto(
             uid = "u1",
             username = "Alice",
             joinedAt = Timestamp(Date(nowMillis - 60_000L)),
             lastHeartbeatAt = Timestamp(Date(nowMillis - 10_000L))
         )
+        val stillActiveUser = ConnectedUserFirestoreDto(
+            uid = "u3",
+            username = "Charlie",
+            joinedAt = Timestamp(Date(nowMillis - 130_000L)),
+            lastHeartbeatAt = Timestamp(Date(nowMillis - 120_000L))
+        )
         val staleUser = ConnectedUserFirestoreDto(
             uid = "u2",
             username = "GhostBob",
             joinedAt = Timestamp(Date(nowMillis - 200_000L)),
-            lastHeartbeatAt = Timestamp(Date(nowMillis - 95_000L))
+            lastHeartbeatAt = Timestamp(Date(nowMillis - 155_000L))
         )
         val room = LiveRoomFirestoreDto(
             id = "room-1",
             name = "Test Room",
             administratorUid = "u1",
             administratorName = "Alice",
-            connectedUsers = mapOf("u1" to activeUser, "u2" to staleUser),
+            connectedUsers = mapOf("u1" to activeUser, "u2" to staleUser, "u3" to stillActiveUser),
             currentSolveNumber = 1,
             settings = LiveRoomSettingsFirestoreDto(event = Event.THREE_BY_THREE.name, usersLimit = 10)
         )
@@ -49,8 +55,7 @@ class RoomFirestoreMappersTest {
             nowMillis = nowMillis
         )
 
-        assertEquals(1, session.connectedUsers.size)
-        assertEquals("u1", session.connectedUsers.first().uid)
+        assertEquals(listOf("u3", "u1"), session.connectedUsers.map { it.uid })
         assertTrue(session.hasStaleUsers)
         assertFalse(session.isAdminStaleOrAbsent)
     }
@@ -60,7 +65,7 @@ class RoomFirestoreMappersTest {
         val staleAdmin = ConnectedUserFirestoreDto(
             uid = "admin",
             username = "Admin",
-            lastHeartbeatAt = Timestamp(Date(nowMillis - 120_000L))
+            lastHeartbeatAt = Timestamp(Date(nowMillis - 160_000L))
         )
         val activeUser = ConnectedUserFirestoreDto(
             uid = "u2",
@@ -115,11 +120,16 @@ class RoomFirestoreMappersTest {
         val unlockedOnLeave = roomAfterU2Left.toDomainRoomSession(solveWaitingForU2, "<svg/>", "u1", nowMillis)
         assertTrue(unlockedOnLeave.isCurrentRoundReady)
 
-        // Both u1 & u2 acked, then u3 joins mid-round -> does NOT relock
+        // Both u1 & u2 acked, then u3 joins mid-round -> does NOT relock and u3 is not required to ack
         val solveBothAcked = solveWaitingForU2.copy(acknowledgedBy = mapOf("u1" to true, "u2" to true))
         val roomWithU3Joined = roomWithTwo.copy(connectedUsers = mapOf("u1" to u1, "u2" to u2, "u3" to u3))
         val midRoundJoinSession = roomWithU3Joined.toDomainRoomSession(solveBothAcked, "<svg/>", "u1", nowMillis)
         assertTrue(midRoundJoinSession.isCurrentRoundReady)
+        assertTrue(midRoundJoinSession.isCurrentUserRequiredToAck)
+
+        val u3MidRoundSession = roomWithU3Joined.toDomainRoomSession(solveBothAcked, "<svg/>", "u3", nowMillis)
+        assertTrue(u3MidRoundSession.isCurrentRoundReady)
+        assertFalse(u3MidRoundSession.isCurrentUserRequiredToAck)
     }
 
     @Test

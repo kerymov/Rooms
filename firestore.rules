@@ -15,7 +15,7 @@ service cloud.firestore {
                 || !(roomData.administratorUid in users)
                 || users[roomData.administratorUid].get('username', '') == ''
                 || (users[roomData.administratorUid].get('lastHeartbeatAt', null) != null
-                    && users[roomData.administratorUid].get('lastHeartbeatAt', null) < request.time - duration.value(90, 's'));
+                    && users[roomData.administratorUid].get('lastHeartbeatAt', null) < request.time - duration.value(150, 's'));
         }
 
         function onlyMutatesOwnKey(newMap, oldMap) {
@@ -24,12 +24,6 @@ service cloud.firestore {
 
         match /userSessions/{uid} {
             allow read, write: if isSignedIn() && request.auth.uid == uid;
-            // Allow current room admin to clear a kicked user's activeRoomId
-            allow update: if isSignedIn()
-                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['activeRoomId', 'updatedAt'])
-                && request.resource.data.activeRoomId == null
-                && resource.data.activeRoomId != null
-                && get(/databases/$(database)/documents/rooms/$(resource.data.activeRoomId)).data.administratorUid == request.auth.uid;
         }
 
         match /roomNames/{nameHash} {
@@ -87,13 +81,25 @@ service cloud.firestore {
                             request.resource.data.get('kickedAt', {}),
                             resource.data.get('kickedAt', {})
                         ))
-                    && request.resource.data.connectedUsersCount == request.resource.data.get('connectedUsers', {}).size())
-                // 4. Fallback takeover / stale-admin pruning ONLY when room is empty or admin heartbeat is stale (>90s)
+                    && request.resource.data.connectedUsersCount == request.resource.data.get('connectedUsers', {}).size()
+                    && (request.resource.data.connectedUsersCount <= resource.data.settings.usersLimit
+                        || request.resource.data.connectedUsersCount < resource.data.connectedUsersCount))
+                // 4. Fallback takeover / stale-admin pruning ONLY when room is empty or admin heartbeat is stale (>150s)
                 || (isAdminAbsentOrStale(resource.data)
                     && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                         'connectedUsers', 'connectedUserNames', 'connectedUsersCount',
                         'participantNames', 'kickedAt', 'administratorUid', 'administratorName'
-                    ]))
+                    ])
+                    && (request.auth.uid in request.resource.data.get('connectedUsers', {})
+                        || request.auth.uid in resource.data.get('connectedUsers', {}))
+                    && request.resource.data.connectedUsersCount == request.resource.data.get('connectedUsers', {}).size()
+                    && (request.resource.data.connectedUsersCount == 0
+                        || request.resource.data.administratorUid in request.resource.data.get('connectedUsers', {}))
+                    && (!('kickedAt' in request.resource.data.diff(resource.data).affectedKeys())
+                        || onlyMutatesOwnKey(
+                            request.resource.data.get('kickedAt', {}),
+                            resource.data.get('kickedAt', {})
+                        )))
             );
 
             match /solves/{solveNumber} {
@@ -102,18 +108,24 @@ service cloud.firestore {
                 allow create, delete: if isRoomAdmin(get(/databases/$(database)/documents/rooms/$(roomId)).data);
                 // Participants can ONLY update their own key in acknowledgedBy and/or results
                 allow update: if isSignedIn()
+                    && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.get('connectedUsers', {})
                     && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['acknowledgedBy', 'results'])
                     && (!('acknowledgedBy' in request.resource.data.diff(resource.data).affectedKeys())
-                        || onlyMutatesOwnKey(
-                            request.resource.data.get('acknowledgedBy', {}),
-                            resource.data.get('acknowledgedBy', {})
-                        ))
-                    && (!('results' in request.resource.data.diff(resource.data).affectedKeys())
                         || (onlyMutatesOwnKey(
+                                request.resource.data.get('acknowledgedBy', {}),
+                                resource.data.get('acknowledgedBy', {})
+                            )
+                            && request.resource.data.acknowledgedBy[request.auth.uid] == true))
+                    && (!('results' in request.resource.data.diff(resource.data).affectedKeys())
+                        || (!(request.auth.uid in resource.data.get('results', {}))
+                            && onlyMutatesOwnKey(
                                 request.resource.data.get('results', {}),
                                 resource.data.get('results', {})
                             )
-                            && request.resource.data.results[request.auth.uid].userUid == request.auth.uid));
+                            && request.resource.data.results[request.auth.uid].userUid == request.auth.uid
+                            && request.resource.data.results[request.auth.uid].timeInMilliseconds is int
+                            && request.resource.data.results[request.auth.uid].timeInMilliseconds >= 0
+                            && request.resource.data.results[request.auth.uid].penalty in ['NO_PENALTY', 'PLUS_TWO', 'DNF']));
             }
         }
     }

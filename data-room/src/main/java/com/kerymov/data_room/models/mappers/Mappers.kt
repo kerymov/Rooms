@@ -12,7 +12,7 @@ import com.kerymov.domain_common_speedcubing.models.Solve
 import com.kerymov.domain_room.models.RoomParticipant
 import com.kerymov.domain_room.models.RoomSession
 
-const val STALE_USER_THRESHOLD_MS = 90_000L
+const val STALE_USER_THRESHOLD_MS = 150_000L
 
 fun ConnectedUserFirestoreDto.isValidParticipant(mapKeyUid: String = uid): Boolean {
     val effectiveUid = uid.ifBlank { mapKeyUid }
@@ -125,6 +125,9 @@ fun LiveRoomFirestoreDto.toDomainRoomSession(
     val hasCurrentUserAcknowledged = effectiveCurrentSolveDto != null &&
         (currentUserUid in acknowledgedUids)
 
+    val isCurrentUserRequiredToAck = effectiveCurrentSolveDto != null &&
+        (currentUserUid in requiredActiveAckUids)
+
     val areAllConnectedUsersFinishedCurrentSolve = effectiveCurrentSolveDto != null &&
         activeUids.isNotEmpty() &&
         activeUids.all { uid -> effectiveCurrentSolveDto.results.containsKey(uid) }
@@ -156,6 +159,7 @@ fun LiveRoomFirestoreDto.toDomainRoomSession(
         acknowledgedUsersCount = acknowledgedRequiredCount,
         requiredAckUsersCount = requiredActiveAckUids.size,
         hasCurrentUserAcknowledged = hasCurrentUserAcknowledged,
+        isCurrentUserRequiredToAck = isCurrentUserRequiredToAck,
         areAllConnectedUsersFinishedCurrentSolve = areAllConnectedUsersFinishedCurrentSolve,
         hasStaleUsers = hasStaleUsers,
         isAdminStaleOrAbsent = adminStaleOrAbsent,

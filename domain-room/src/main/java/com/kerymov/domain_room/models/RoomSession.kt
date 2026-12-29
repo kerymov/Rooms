@@ -34,6 +34,7 @@ data class RoomSession(
     val acknowledgedUsersCount: Int,
     val requiredAckUsersCount: Int,
     val hasCurrentUserAcknowledged: Boolean,
+    val isCurrentUserRequiredToAck: Boolean = true,
     val areAllConnectedUsersFinishedCurrentSolve: Boolean,
     val hasStaleUsers: Boolean,
     val isAdminStaleOrAbsent: Boolean,

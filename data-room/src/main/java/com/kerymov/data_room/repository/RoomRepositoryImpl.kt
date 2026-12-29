@@ -29,6 +29,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.catch
@@ -39,11 +41,13 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RoomRepositoryImpl(
@@ -64,81 +68,124 @@ class RoomRepositoryImpl(
         val currentUid = userProvider.userUid.firstOrNull()
         if (currentUid.isNullOrBlank()) {
             send(BaseResult.Error(RoomException.UnauthorizedException))
+            close()
             return@channelFlow
         }
 
-        val sharedRoomFlow = remoteDataSource.observeRoom(roomId)
-            .shareIn(
-                scope = this,
-                started = SharingStarted.Eagerly,
-                replay = 1
-            )
+        var disconnectedCleanly = false
+        try {
+            coroutineScope {
+                val sharedRoomFlow = remoteDataSource.observeRoom(roomId)
+                    .shareIn(
+                        scope = this,
+                        started = SharingStarted.Eagerly,
+                        replay = 1
+                    )
 
-        val currentSolveFlow = sharedRoomFlow
-            .map { it?.currentSolveNumber ?: 0 }
-            .distinctUntilChanged()
-            .flatMapLatest { solveNumber ->
-                if (solveNumber > 0) {
-                    remoteDataSource.observeCurrentSolve(roomId, solveNumber)
-                } else {
-                    flowOf(null)
+                val currentSolveFlow = sharedRoomFlow
+                    .map { it?.currentSolveNumber ?: 0 }
+                    .distinctUntilChanged()
+                    .flatMapLatest { solveNumber ->
+                        if (solveNumber > 0) {
+                            remoteDataSource.observeCurrentSolve(roomId, solveNumber)
+                        } else {
+                            flowOf(null)
+                        }
+                    }
+
+                val latestObservedActiveRoomId = AtomicReference<String?>(null)
+                val userSessionFlow = remoteDataSource.observeUserSession(currentUid)
+                    .onEach { session ->
+                        latestObservedActiveRoomId.set(session?.activeRoomId?.takeIf { it.isNotBlank() })
+                    }
+
+                var hasSeenSelfConnected = false
+
+                combine(
+                    sharedRoomFlow,
+                    currentSolveFlow,
+                    userSessionFlow
+                ) { roomDto, solveDto, userSessionDto ->
+                    Triple(roomDto, solveDto, userSessionDto)
                 }
+                    .collect { (roomDto, solveDto, userSessionDto) ->
+                        if (roomDto == null) {
+                            send(BaseResult.Success(RoomSessionEvent.Disconnected(RoomDisconnectReason.ROOM_DELETED)))
+                            disconnectedCleanly = true
+                            close()
+                            cancel()
+                            return@collect
+                        }
+
+                        val sessionActiveRoom = userSessionDto?.activeRoomId?.takeIf { it.isNotBlank() }
+                        if (sessionActiveRoom != null && sessionActiveRoom != roomId) {
+                            send(BaseResult.Success(RoomSessionEvent.Disconnected(RoomDisconnectReason.CONNECTED_ELSEWHERE)))
+                            disconnectedCleanly = true
+                            close()
+                            cancel()
+                            return@collect
+                        }
+
+                        val selfEntry = roomDto.connectedUsers[currentUid]
+                        val isUserPresent = selfEntry != null && selfEntry.isValidParticipant(currentUid)
+                        if (isUserPresent) {
+                            hasSeenSelfConnected = true
+                        } else if (hasSeenSelfConnected) {
+                            val reason = if (roomDto.kickedAt.containsKey(currentUid)) {
+                                RoomDisconnectReason.KICKED_BY_ADMIN
+                            } else {
+                                // observeRoom and observeUserSession are independent Firestore listeners, so the room
+                                // removal from an atomic joinRoom commit can arrive ahead of userSessions/{uid}.
+                                // Confirm userSessions/{uid} before classifying the disconnect as SESSION_EXPIRED.
+                                val authoritativeActiveRoom = latestObservedActiveRoomId.get()?.takeIf { it != roomId }
+                                    ?: try {
+                                        remoteDataSource.getActiveRoomId(currentUid)?.takeIf { it.isNotBlank() }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                    ?: latestObservedActiveRoomId.get()
+
+                                if (authoritativeActiveRoom != null && authoritativeActiveRoom != roomId) {
+                                    RoomDisconnectReason.CONNECTED_ELSEWHERE
+                                } else {
+                                    RoomDisconnectReason.SESSION_EXPIRED
+                                }
+                            }
+                            send(BaseResult.Success(RoomSessionEvent.Disconnected(reason)))
+                            disconnectedCleanly = true
+                            close()
+                            cancel()
+                            return@collect
+                        }
+
+                        // Skip transient mismatched emission while flatMapLatest switches from solves/{N} to solves/{N+1}
+                        if (roomDto.currentSolveNumber > 0 && solveDto != null && solveDto.solveNumber != roomDto.currentSolveNumber) {
+                            return@collect
+                        }
+
+                        val event = parseEvent(roomDto.settings.event)
+                        val matchingSolveDto = solveDto?.takeIf { it.solveNumber == roomDto.currentSolveNumber }
+                        val currentSolveSvg = matchingSolveDto?.scramble
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { scrambleText ->
+                                runCatching { scrambleGenerator.renderScrambleSvg(event, scrambleText) }
+                                    .onFailure { Log.w(TAG, "Failed to render scramble SVG", it) }
+                                    .getOrNull()
+                            }
+
+                        val session = roomDto.toDomainRoomSession(
+                            currentSolveDto = matchingSolveDto,
+                            currentSolveSvg = currentSolveSvg,
+                            currentUserUid = currentUid
+                        )
+                        send(BaseResult.Success(RoomSessionEvent.Active(session)))
+                    }
             }
-
-        val userSessionFlow = remoteDataSource.observeUserSession(currentUid)
-
-        var hasSeenSelfConnected = false
-
-        combine(
-            sharedRoomFlow,
-            currentSolveFlow,
-            userSessionFlow
-        ) { roomDto, solveDto, userSessionDto ->
-            Triple(roomDto, solveDto, userSessionDto)
+        } catch (e: CancellationException) {
+            if (!disconnectedCleanly) throw e
         }
-            .collect { (roomDto, solveDto, userSessionDto) ->
-                if (roomDto == null) {
-                    send(BaseResult.Success(RoomSessionEvent.Disconnected(RoomDisconnectReason.ROOM_DELETED)))
-                    return@collect
-                }
-
-                val sessionActiveRoom = userSessionDto?.activeRoomId
-                if (sessionActiveRoom != null && sessionActiveRoom != roomId) {
-                    send(BaseResult.Success(RoomSessionEvent.Disconnected(RoomDisconnectReason.CONNECTED_ELSEWHERE)))
-                    return@collect
-                }
-
-                val selfEntry = roomDto.connectedUsers[currentUid]
-                val isUserPresent = selfEntry != null && selfEntry.isValidParticipant(currentUid)
-                if (isUserPresent) {
-                    hasSeenSelfConnected = true
-                } else if (hasSeenSelfConnected) {
-                    val reason = if (roomDto.kickedAt.containsKey(currentUid)) {
-                        RoomDisconnectReason.KICKED_BY_ADMIN
-                    } else {
-                        RoomDisconnectReason.SESSION_EXPIRED
-                    }
-                    send(BaseResult.Success(RoomSessionEvent.Disconnected(reason)))
-                    return@collect
-                }
-
-                val event = parseEvent(roomDto.settings.event)
-                val matchingSolveDto = solveDto?.takeIf { it.solveNumber == roomDto.currentSolveNumber }
-                val currentSolveSvg = matchingSolveDto?.scramble
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { scrambleText ->
-                        runCatching { scrambleGenerator.renderScrambleSvg(event, scrambleText) }
-                            .onFailure { Log.w(TAG, "Failed to render scramble SVG", it) }
-                            .getOrNull()
-                    }
-
-                val session = roomDto.toDomainRoomSession(
-                    currentSolveDto = matchingSolveDto,
-                    currentSolveSvg = currentSolveSvg,
-                    currentUserUid = currentUid
-                )
-                send(BaseResult.Success(RoomSessionEvent.Active(session)))
-            }
     }.catch { throwable ->
         if (throwable is CancellationException) throw throwable
         emit(BaseResult.Error(mapException(throwable)))
@@ -172,16 +219,8 @@ class RoomRepositoryImpl(
 
         sessionMutex.withLock {
             try {
-                // Requirement #8: ensure user is connected to only one room at a time
-                val previousRoomId = runCatching { remoteDataSource.getActiveRoomId(currentUid) }
-                    .getOrNull()
-                    ?: activeRoomId
-
-                if (!previousRoomId.isNullOrBlank() && previousRoomId != roomId) {
-                    runCatching { remoteDataSource.leaveRoom(previousRoomId, currentUid) }
-                        .onFailure { Log.w(TAG, "Failed to clean up previous room $previousRoomId", it) }
-                }
-
+                // Requirement #8: previous-room leave, new-room join, and userSessions/{uid} update
+                // execute atomically inside a single Firestore transaction in RemoteRoomDataSource.joinRoom.
                 remoteDataSource.joinRoom(
                     roomId = roomId,
                     uid = currentUid,
@@ -407,9 +446,7 @@ class RoomRepositoryImpl(
             ?: return@withContext BaseResult.Success(Unit)
 
         sessionMutex.withLock {
-            val roomId = activeRoomId
-                ?: runCatching { remoteDataSource.getActiveRoomId(currentUid) }.getOrNull()
-                ?: return@withContext BaseResult.Success(Unit)
+            val roomId = activeRoomId ?: return@withContext BaseResult.Success(Unit)
 
             try {
                 remoteDataSource.leaveRoom(roomId = roomId, uid = currentUid)
@@ -441,7 +478,7 @@ class RoomRepositoryImpl(
             is FirebaseFirestoreException -> {
                 when (throwable.code) {
                     FirebaseFirestoreException.Code.UNAUTHENTICATED -> RoomException.UnauthorizedException
-                    FirebaseFirestoreException.Code.PERMISSION_DENIED -> RoomException.NotRoomAdminException
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED -> RoomException.PermissionDeniedException
                     FirebaseFirestoreException.Code.NOT_FOUND -> RoomException.RoomNotFoundException
                     FirebaseFirestoreException.Code.UNAVAILABLE,
                     FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> CommonException.ConnectionException(throwable)

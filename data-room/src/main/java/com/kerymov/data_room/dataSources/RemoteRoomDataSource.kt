@@ -2,7 +2,10 @@ package com.kerymov.data_room.dataSources
 
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.Source
 import com.kerymov.data_room.models.ConnectedUserFirestoreDto
 import com.kerymov.data_room.models.LiveRoomFirestoreDto
 import com.kerymov.data_room.models.SolveFirestoreDto
@@ -15,6 +18,7 @@ import com.kerymov.domain_common_speedcubing.models.Penalty
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.tasks.await
 import javax.inject.Inject
 
@@ -39,13 +43,26 @@ class RemoteRoomDataSource @Inject constructor(
         firestore.collection(USER_SESSIONS_COLLECTION).document(uid)
 
     fun observeRoom(roomId: String): Flow<LiveRoomFirestoreDto?> = callbackFlow {
-        val registration = roomDoc(roomId).addSnapshotListener { snapshot, error ->
+        // Use MetadataChanges.INCLUDE + ignore isFromCache snapshots because all room mutations
+        // run inside Firestore server transactions (which bypass local cache). Ignoring cache-only
+        // snapshots prevents stale room state or missing-doc cache hits from firing on attach,
+        // while MetadataChanges.INCLUDE guarantees a server snapshot always fires when synced.
+        val registration = roomDoc(roomId).addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
             if (error != null) {
                 close(error)
                 return@addSnapshotListener
             }
 
-            if (snapshot == null || !snapshot.exists()) {
+            if (snapshot == null) {
+                trySend(null)
+                return@addSnapshotListener
+            }
+
+            if (snapshot.metadata.isFromCache) {
+                return@addSnapshotListener
+            }
+
+            if (!snapshot.exists()) {
                 trySend(null)
             } else {
                 val room = snapshot.toObject(LiveRoomFirestoreDto::class.java)?.copy(id = snapshot.id)
@@ -54,7 +71,7 @@ class RemoteRoomDataSource @Inject constructor(
         }
 
         awaitClose { registration.remove() }
-    }
+    }.distinctUntilChanged()
 
     fun observeCurrentSolve(roomId: String, solveNumber: Int): Flow<SolveFirestoreDto?> = callbackFlow {
         val registration = solveDoc(roomId, solveNumber).addSnapshotListener { snapshot, error ->
@@ -74,13 +91,26 @@ class RemoteRoomDataSource @Inject constructor(
     }
 
     fun observeUserSession(uid: String): Flow<UserSessionFirestoreDto?> = callbackFlow {
-        val registration = userSessionDoc(uid).addSnapshotListener { snapshot, error ->
+        // Use MetadataChanges.INCLUDE + ignore isFromCache snapshots because joinRoom/leaveRoom
+        // execute via Firestore server transactions and do not update local persistence cache.
+        // Without this, re-attaching the listener after leaving/getting kicked from Room A emits
+        // the cached activeRoomId="roomA" and falsely triggers CONNECTED_ELSEWHERE in Room B.
+        val registration = userSessionDoc(uid).addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
             if (error != null) {
                 close(error)
                 return@addSnapshotListener
             }
 
-            if (snapshot == null || !snapshot.exists()) {
+            if (snapshot == null) {
+                trySend(null)
+                return@addSnapshotListener
+            }
+
+            if (snapshot.metadata.isFromCache) {
+                return@addSnapshotListener
+            }
+
+            if (!snapshot.exists()) {
                 trySend(null)
             } else {
                 trySend(snapshot.toObject(UserSessionFirestoreDto::class.java))
@@ -88,7 +118,7 @@ class RemoteRoomDataSource @Inject constructor(
         }
 
         awaitClose { registration.remove() }
-    }
+    }.distinctUntilChanged()
 
     suspend fun fetchSolvesHistory(
         roomId: String,
@@ -109,7 +139,7 @@ class RemoteRoomDataSource @Inject constructor(
     }
 
     suspend fun getActiveRoomId(uid: String): String? {
-        val snapshot = userSessionDoc(uid).get().await()
+        val snapshot = userSessionDoc(uid).get(Source.SERVER).await()
         if (!snapshot.exists()) return null
         return snapshot.toObject(UserSessionFirestoreDto::class.java)?.activeRoomId
     }
@@ -120,12 +150,48 @@ class RemoteRoomDataSource @Inject constructor(
         username: String,
         nowMillis: Long = System.currentTimeMillis()
     ) {
+        var attemptedSpeculativeTakeover = false
+        try {
+            joinRoomInternal(
+                roomId = roomId,
+                uid = uid,
+                username = username,
+                nowMillis = nowMillis,
+                forceStandardNonAdminJoin = false,
+                onSpeculativeTakeoverAttempt = { attempted -> attemptedSpeculativeTakeover = attempted }
+            )
+        } catch (e: FirebaseFirestoreException) {
+            if (attemptedSpeculativeTakeover && e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                // Fallback to standard non-admin join (Rule #3) if client clock skew caused
+                // a speculative stale-admin takeover (Rule #4) to be rejected by server time.
+                joinRoomInternal(
+                    roomId = roomId,
+                    uid = uid,
+                    username = username,
+                    nowMillis = nowMillis,
+                    forceStandardNonAdminJoin = true
+                )
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun joinRoomInternal(
+        roomId: String,
+        uid: String,
+        username: String,
+        nowMillis: Long,
+        forceStandardNonAdminJoin: Boolean,
+        onSpeculativeTakeoverAttempt: (Boolean) -> Unit = {}
+    ) {
         val safeUsername = username.trim().ifBlank { "Player" }
 
         firestore.runTransaction { transaction ->
             val roomRef = roomDoc(roomId)
             val sessionRef = userSessionDoc(uid)
 
+            val sessionSnapshot = transaction.get(sessionRef)
             val roomSnapshot = transaction.get(roomRef)
             if (!roomSnapshot.exists()) {
                 throw RoomNotFoundDataException()
@@ -134,13 +200,37 @@ class RemoteRoomDataSource @Inject constructor(
             val room = roomSnapshot.toObject(LiveRoomFirestoreDto::class.java)?.copy(id = roomSnapshot.id)
                 ?: throw RoomNotFoundDataException()
 
-            val activeMap = room.activeUsers(nowMillis, STALE_USER_THRESHOLD_MS)
+            val writeStaleThresholdMs = CLIENT_WRITE_STALE_THRESHOLD_MS
+            val activeMap = room.activeUsers(nowMillis, writeStaleThresholdMs)
             val alreadyConnected = room.connectedUsers.containsKey(uid)
-            val adminStaleOrAbsent = room.isAdminStaleOrAbsent(nowMillis, STALE_USER_THRESHOLD_MS)
-            val canMutateRoomWide = room.administratorUid == uid || adminStaleOrAbsent
+            val isAdmin = room.administratorUid == uid
+            val adminStaleOrAbsent = room.isAdminStaleOrAbsent(nowMillis, writeStaleThresholdMs)
+            val canMutateRoomWide = isAdmin || (!forceStandardNonAdminJoin && adminStaleOrAbsent)
+            onSpeculativeTakeoverAttempt(!isAdmin && canMutateRoomWide)
 
             if (!alreadyConnected && activeMap.size >= room.settings.usersLimit) {
                 throw RoomFullDataException()
+            }
+
+            // Read previous room BEFORE any writes so room switching is fully atomic
+            val previousRoomId = if (sessionSnapshot.exists()) {
+                sessionSnapshot.getString(FIELD_ACTIVE_ROOM_ID)?.takeIf { it.isNotBlank() && it != roomId }
+            } else {
+                null
+            }
+            val previousRoomRef = previousRoomId?.let { roomDoc(it) }
+            val previousRoomSnapshot = previousRoomRef?.let { transaction.get(it) }
+            val previousRoomUpdates = if (previousRoomSnapshot != null && previousRoomSnapshot.exists()) {
+                val previousRoom = previousRoomSnapshot
+                    .toObject(LiveRoomFirestoreDto::class.java)
+                    ?.copy(id = previousRoomSnapshot.id)
+                if (previousRoom != null && previousRoom.connectedUsers.containsKey(uid)) {
+                    buildLeaveRoomUpdates(previousRoom, uid, nowMillis)
+                } else {
+                    null
+                }
+            } else {
+                null
             }
 
             val selfEntry = mapOf(
@@ -205,6 +295,9 @@ class RemoteRoomDataSource @Inject constructor(
                 }
             }
 
+            if (previousRoomRef != null && previousRoomUpdates != null) {
+                transaction.update(previousRoomRef, previousRoomUpdates)
+            }
             transaction.update(roomRef, roomUpdates)
             transaction.set(
                 sessionRef,
@@ -233,44 +326,7 @@ class RemoteRoomDataSource @Inject constructor(
             if (roomSnapshot.exists()) {
                 val room = roomSnapshot.toObject(LiveRoomFirestoreDto::class.java)?.copy(id = roomSnapshot.id)
                 if (room != null && room.connectedUsers.containsKey(uid)) {
-                    val isAdmin = room.administratorUid == uid
-                    val roomUpdates = mutableMapOf<String, Any>()
-
-                    if (isAdmin) {
-                        val remainingActive = room.activeUsers(nowMillis, STALE_USER_THRESHOLD_MS)
-                            .filterKeys { it != uid }
-
-                        val nextConnectedUsers = remainingActive.mapValues { (memberUid, user) ->
-                            user.toFirestoreMap(memberUid)
-                        }
-                        val nextNames = remainingActive.values
-                            .sortedBy { it.joinedAt?.toDate()?.time ?: Long.MAX_VALUE }
-                            .map { it.username.trim() }
-
-                        roomUpdates[FIELD_CONNECTED_USERS] = nextConnectedUsers
-                        roomUpdates[FIELD_CONNECTED_USER_NAMES] = nextNames
-                        roomUpdates[FIELD_CONNECTED_USERS_COUNT] = nextConnectedUsers.size
-
-                        // Rule #6 & #7: transfer admin randomly to another valid active participant (sole user if 1)
-                        if (remainingActive.isNotEmpty()) {
-                            val (nextAdminUid, nextAdmin) = remainingActive.entries.random()
-                            roomUpdates[FIELD_ADMINISTRATOR_UID] = nextAdminUid
-                            roomUpdates[FIELD_ADMINISTRATOR_NAME] = nextAdmin.username.trim()
-                        }
-                    } else {
-                        // Non-admin leave: strictly mutate only own connectedUsers.<uid> + synced counts/names
-                        val remaining = room.connectedUsers.filterKeys { it != uid }
-                        val nextNames = remaining.entries
-                            .filter { it.value.isValidParticipant(it.key) }
-                            .sortedBy { it.value.joinedAt?.toDate()?.time ?: Long.MAX_VALUE }
-                            .map { it.value.username.trim() }
-
-                        roomUpdates["$FIELD_CONNECTED_USERS.$uid"] = FieldValue.delete()
-                        roomUpdates[FIELD_CONNECTED_USER_NAMES] = nextNames
-                        roomUpdates[FIELD_CONNECTED_USERS_COUNT] = remaining.size
-                    }
-
-                    transaction.update(roomRef, roomUpdates)
+                    transaction.update(roomRef, buildLeaveRoomUpdates(room, uid, nowMillis))
                 }
             }
 
@@ -330,9 +386,9 @@ class RemoteRoomDataSource @Inject constructor(
             val room = roomSnapshot.toObject(LiveRoomFirestoreDto::class.java)?.copy(id = roomSnapshot.id)
                 ?: return@runTransaction
 
-            val activeMap = room.activeUsers(nowMillis, STALE_USER_THRESHOLD_MS)
+            val activeMap = room.activeUsers(nowMillis, CLIENT_WRITE_STALE_THRESHOLD_MS)
             val hasStaleUsers = activeMap.size < room.connectedUsers.size
-            val adminStaleOrAbsent = room.isAdminStaleOrAbsent(nowMillis, STALE_USER_THRESHOLD_MS)
+            val adminStaleOrAbsent = room.isAdminStaleOrAbsent(nowMillis, CLIENT_WRITE_STALE_THRESHOLD_MS)
 
             if (!hasStaleUsers && !adminStaleOrAbsent) return@runTransaction
 
@@ -400,6 +456,11 @@ class RemoteRoomDataSource @Inject constructor(
                 throw RoundAlreadyAdvancedDataException()
             }
 
+            val existingSolve = solveSnapshot.toObject(SolveFirestoreDto::class.java)
+            if (existingSolve?.results?.containsKey(uid) == true) {
+                return@runTransaction
+            }
+
             val resultMap = mapOf(
                 FIELD_USER_UID to uid,
                 FIELD_USER_NAME to safeUsername,
@@ -430,6 +491,11 @@ class RemoteRoomDataSource @Inject constructor(
 
             val room = roomSnapshot.toObject(LiveRoomFirestoreDto::class.java)?.copy(id = roomSnapshot.id)
                 ?: throw RoomNotFoundDataException()
+
+            val adminEntry = room.connectedUsers[adminUid]
+            if (adminEntry == null || !adminEntry.isValidParticipant(adminUid)) {
+                throw UserNotInRoomDataException()
+            }
 
             if (room.administratorUid != adminUid) {
                 throw NotRoomAdminDataException()
@@ -483,6 +549,11 @@ class RemoteRoomDataSource @Inject constructor(
             val room = roomSnapshot.toObject(LiveRoomFirestoreDto::class.java)?.copy(id = roomSnapshot.id)
                 ?: throw RoomNotFoundDataException()
 
+            val adminEntry = room.connectedUsers[adminUid]
+            if (adminEntry == null || !adminEntry.isValidParticipant(adminUid)) {
+                throw UserNotInRoomDataException()
+            }
+
             if (room.administratorUid != adminUid) {
                 throw NotRoomAdminDataException()
             }
@@ -512,10 +583,8 @@ class RemoteRoomDataSource @Inject constructor(
     ) {
         firestore.runTransaction { transaction ->
             val roomRef = roomDoc(roomId)
-            val targetSessionRef = userSessionDoc(targetUid)
 
             val roomSnapshot = transaction.get(roomRef)
-            val targetSessionSnapshot = transaction.get(targetSessionRef)
 
             if (!roomSnapshot.exists()) {
                 throw RoomNotFoundDataException()
@@ -526,6 +595,10 @@ class RemoteRoomDataSource @Inject constructor(
 
             if (room.administratorUid != adminUid || targetUid == adminUid) {
                 throw NotRoomAdminDataException()
+            }
+
+            if (!room.connectedUsers.containsKey(targetUid)) {
+                throw UserNotInRoomDataException()
             }
 
             val remaining = room.connectedUsers.filterKeys { it != targetUid }
@@ -542,18 +615,6 @@ class RemoteRoomDataSource @Inject constructor(
             )
 
             transaction.update(roomRef, roomUpdates)
-
-            if (targetSessionSnapshot.exists() &&
-                targetSessionSnapshot.getString(FIELD_ACTIVE_ROOM_ID) == roomId
-            ) {
-                transaction.update(
-                    targetSessionRef,
-                    mapOf(
-                        FIELD_ACTIVE_ROOM_ID to null,
-                        FIELD_UPDATED_AT to FieldValue.serverTimestamp()
-                    )
-                )
-            }
             Unit
         }.await()
     }
@@ -597,6 +658,51 @@ class RemoteRoomDataSource @Inject constructor(
         }.await()
     }
 
+    private fun buildLeaveRoomUpdates(
+        room: LiveRoomFirestoreDto,
+        uid: String,
+        nowMillis: Long
+    ): Map<String, Any> {
+        val isAdmin = room.administratorUid == uid
+        val roomUpdates = mutableMapOf<String, Any>()
+
+        if (isAdmin) {
+            val remainingActive = room.activeUsers(nowMillis, STALE_USER_THRESHOLD_MS)
+                .filterKeys { it != uid }
+
+            val nextConnectedUsers = remainingActive.mapValues { (memberUid, user) ->
+                user.toFirestoreMap(memberUid)
+            }
+            val nextNames = remainingActive.values
+                .sortedBy { it.joinedAt?.toDate()?.time ?: Long.MAX_VALUE }
+                .map { it.username.trim() }
+
+            roomUpdates[FIELD_CONNECTED_USERS] = nextConnectedUsers
+            roomUpdates[FIELD_CONNECTED_USER_NAMES] = nextNames
+            roomUpdates[FIELD_CONNECTED_USERS_COUNT] = nextConnectedUsers.size
+
+            // Rule #6 & #7: transfer admin randomly to another valid active participant (sole user if 1)
+            if (remainingActive.isNotEmpty()) {
+                val (nextAdminUid, nextAdmin) = remainingActive.entries.random()
+                roomUpdates[FIELD_ADMINISTRATOR_UID] = nextAdminUid
+                roomUpdates[FIELD_ADMINISTRATOR_NAME] = nextAdmin.username.trim()
+            }
+        } else {
+            // Non-admin leave: strictly mutate only own connectedUsers.<uid> + synced counts/names
+            val remaining = room.connectedUsers.filterKeys { it != uid }
+            val nextNames = remaining.entries
+                .filter { it.value.isValidParticipant(it.key) }
+                .sortedBy { it.value.joinedAt?.toDate()?.time ?: Long.MAX_VALUE }
+                .map { it.value.username.trim() }
+
+            roomUpdates["$FIELD_CONNECTED_USERS.$uid"] = FieldValue.delete()
+            roomUpdates[FIELD_CONNECTED_USER_NAMES] = nextNames
+            roomUpdates[FIELD_CONNECTED_USERS_COUNT] = remaining.size
+        }
+
+        return roomUpdates
+    }
+
     private fun ConnectedUserFirestoreDto.toFirestoreMap(authoritativeUid: String): Map<String, Any?> {
         return mapOf(
             FIELD_UID to authoritativeUid,
@@ -606,7 +712,10 @@ class RemoteRoomDataSource @Inject constructor(
         )
     }
 
-    private companion object {
+    internal companion object {
+        const val CLIENT_STALE_TAKEOVER_BUFFER_MS = 15_000L
+        const val CLIENT_WRITE_STALE_THRESHOLD_MS = STALE_USER_THRESHOLD_MS + CLIENT_STALE_TAKEOVER_BUFFER_MS
+
         const val ROOMS_COLLECTION = "rooms"
         const val SOLVES_SUBCOLLECTION = "solves"
         const val USER_SESSIONS_COLLECTION = "userSessions"
