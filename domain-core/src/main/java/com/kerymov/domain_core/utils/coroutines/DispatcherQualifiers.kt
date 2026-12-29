@@ -21,3 +21,7 @@ annotation class UnconfinedDispatcher
 @Qualifier
 @Retention(AnnotationRetention.RUNTIME)
 annotation class MainImmediateDispatcher
+
+@Qualifier
+@Retention(AnnotationRetention.RUNTIME)
+annotation class ApplicationScope

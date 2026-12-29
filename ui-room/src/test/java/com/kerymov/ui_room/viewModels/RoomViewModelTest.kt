@@ -4,6 +4,7 @@ import com.kerymov.domain_common_speedcubing.models.Event
 import com.kerymov.domain_common_speedcubing.models.Penalty
 import com.kerymov.domain_common_speedcubing.models.Scramble
 import com.kerymov.domain_common_speedcubing.models.Solve
+import com.kerymov.domain_core.exceptions.CommonException
 import com.kerymov.domain_core.user.UserProvider
 import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_room.exceptions.RoomException
@@ -35,8 +36,11 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -72,6 +76,7 @@ class RoomViewModelTest {
     private lateinit var prewarmScrambleUseCase: PrewarmScrambleUseCase
 
     private lateinit var sessionFlow: MutableSharedFlow<BaseResult<RoomSessionEvent>>
+    private var fakeElapsedRealtimeMs = 1_000L
 
     private val defaultRoomDetails = RoomDetailsUi(
         id = "room-1",
@@ -105,6 +110,7 @@ class RoomViewModelTest {
         prewarmScrambleUseCase = mockk(relaxed = true)
 
         sessionFlow = MutableSharedFlow(replay = 1)
+        fakeElapsedRealtimeMs = 1_000L
 
         every { userProvider.userUid } returns flowOf("uid-admin")
         coEvery { joinRoomUseCase("room-1") } returns BaseResult.Success(Unit)
@@ -143,8 +149,11 @@ class RoomViewModelTest {
         removeUserUseCase = removeUserUseCase,
         transferAdminRightsUseCase = transferAdminRightsUseCase,
         prewarmScrambleUseCase = prewarmScrambleUseCase,
-        ioDispatcher = testDispatcher
-    )
+        ioDispatcher = testDispatcher,
+        applicationScope = CoroutineScope(SupervisorJob() + testDispatcher)
+    ).apply {
+        elapsedRealtimeProvider = { fakeElapsedRealtimeMs }
+    }
 
     @Test
     fun `typing mode applies PLUS_TWO penalty and submits exact time without resetting to zero`() = runTest {
@@ -324,8 +333,7 @@ class RoomViewModelTest {
                 com.kerymov.ui_room.models.RoomParticipantUi("u1", "Alice", isAdmin = true),
                 com.kerymov.ui_room.models.RoomParticipantUi("u-ghost", "   ", isAdmin = false),
                 com.kerymov.ui_room.models.RoomParticipantUi("", "", isAdmin = false)
-            ),
-            allParticipantNames = mapOf("u1" to "Alice", "u2" to "DisconnectedBob", "u-ghost" to "")
+            )
         )
 
         assertEquals(listOf("u1" to "Alice"), state.resultsParticipants)
@@ -427,6 +435,472 @@ class RoomViewModelTest {
         viewModel.sendSolveResult()
 
         assertEquals(RoomDisconnectReason.SESSION_EXPIRED, viewModel.uiState.value.disconnectReason)
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `removeUser shows error message when target user is no longer in room`() = runTest {
+        coEvery { removeUserUseCase("room-1", "uid-2") } returns
+            BaseResult.Error(RoomException.UserNotInRoomException)
+
+        val viewModel = createViewModel()
+        viewModel.removeUser("uid-2")
+
+        assertEquals("User is no longer in the room", viewModel.uiState.value.errorMessage)
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `kicked user immediately clears own session and keeps leaveRoom idempotent`() = runTest {
+        val viewModel = createViewModel()
+
+        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Disconnected(RoomDisconnectReason.KICKED_BY_ADMIN)))
+
+        assertEquals(RoomDisconnectReason.KICKED_BY_ADMIN, viewModel.uiState.value.disconnectReason)
+        coVerify(exactly = 1) { leaveRoomUseCase("room-1") }
+
+        var exited = false
+        viewModel.leaveRoom { exited = true }
+
+        assertTrue(exited)
+        coVerify(exactly = 1) { leaveRoomUseCase("room-1") }
+    }
+
+    @Test
+    fun `room deleted immediately clears own session and keeps leaveRoom idempotent`() = runTest {
+        val viewModel = createViewModel()
+
+        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Disconnected(RoomDisconnectReason.ROOM_DELETED)))
+
+        assertEquals(RoomDisconnectReason.ROOM_DELETED, viewModel.uiState.value.disconnectReason)
+        coVerify(exactly = 1) { leaveRoomUseCase("room-1") }
+
+        var exited = false
+        viewModel.leaveRoom { exited = true }
+
+        assertTrue(exited)
+        coVerify(exactly = 1) { leaveRoomUseCase("room-1") }
+    }
+
+    @Test
+    fun `toggleResultsSheet avoids redundant history fetch once loaded and retries after failure`() = runTest {
+        val viewModel = createViewModel()
+
+        // Initial load succeeded on connectToRoom -> toggling results sheet does not refetch
+        viewModel.toggleResultsSheet(true)
+        viewModel.toggleResultsSheet(false)
+        viewModel.toggleResultsSheet(true)
+
+        coVerify(exactly = 1) {
+            fetchSolvesHistoryUseCase("room-1", beforeSolveNumber = null, limit = RoomViewModel.INITIAL_HISTORY_LIMIT)
+        }
+        viewModel.leaveRoom()
+
+        // When initial load fails, opening the results sheet retries until it succeeds
+        coEvery {
+            fetchSolvesHistoryUseCase("room-1", beforeSolveNumber = null, limit = RoomViewModel.INITIAL_HISTORY_LIMIT)
+        } returnsMany listOf(
+            BaseResult.Error(RoomException.RoomNotFoundException),
+            BaseResult.Success(emptyList())
+        )
+
+        val retryViewModel = createViewModel()
+        retryViewModel.toggleResultsSheet(true)
+        retryViewModel.toggleResultsSheet(false)
+        retryViewModel.toggleResultsSheet(true)
+
+        coVerify(exactly = 3) {
+            fetchSolvesHistoryUseCase("room-1", beforeSolveNumber = null, limit = RoomViewModel.INITIAL_HISTORY_LIMIT)
+        }
+        retryViewModel.leaveRoom()
+    }
+
+    @Test
+    fun `leaveRoom called while joinRoom is in-flight invokes leaveRoomUseCase and never starts observer`() = runTest {
+        val joinDeferred = CompletableDeferred<BaseResult<Unit>>()
+        coEvery { joinRoomUseCase("room-1") } coAnswers { joinDeferred.await() }
+
+        val viewModel = createViewModel()
+        viewModel.leaveRoom()
+
+        joinDeferred.complete(BaseResult.Success(Unit))
+
+        coVerify(atLeast = 1) { leaveRoomUseCase("room-1") }
+        coVerify(exactly = 0) { observeRoomSessionUseCase("room-1") }
+        coVerify(exactly = 0) { sendHeartbeatUseCase("room-1") }
+    }
+
+    @Test
+    fun `sendSolveResult preserves time and penalty on transient ConnectionException and allows retry`() = runTest {
+        val viewModel = createViewModel()
+        val solve1 = Solve(1, Scramble("R U R' U'", "<svg/>"), emptyList())
+        sessionFlow.emit(
+            BaseResult.Success(
+                RoomSessionEvent.Active(
+                    RoomSession(
+                        roomId = "room-1",
+                        roomName = "Test Room",
+                        event = Event.THREE_BY_THREE,
+                        administratorUid = "uid-admin",
+                        administratorName = "Admin",
+                        currentSolveNumber = 1,
+                        currentSolve = solve1,
+                        isCurrentRoundReady = true,
+                        acknowledgedUsersCount = 1,
+                        requiredAckUsersCount = 1,
+                        hasCurrentUserAcknowledged = true,
+                        areAllConnectedUsersFinishedCurrentSolve = false,
+                        hasStaleUsers = false,
+                        isAdminStaleOrAbsent = false,
+                        connectedUsers = listOf(RoomParticipant("uid-admin", "Admin", isAdmin = true)),
+                        allParticipantNames = mapOf("uid-admin" to "Admin"),
+                        usersLimit = 10
+                    )
+                )
+            )
+        )
+
+        viewModel.toggleTimerMode(TimerMode.TYPING)
+        viewModel.updateTypingInputTimeText("1050")
+        viewModel.updatePenalty(PenaltyUi.PLUS_TWO)
+
+        coEvery { sendSolveResultUseCase(any()) } returns
+            BaseResult.Error(CommonException.ConnectionException(RuntimeException("offline")))
+
+        viewModel.sendSolveResult()
+
+        assertEquals("1050", viewModel.uiState.value.typingState.inputTimeText)
+        assertEquals(PenaltyUi.PLUS_TWO, viewModel.uiState.value.typingState.penalty)
+        assertEquals(12_500L, viewModel.uiState.value.typingState.timeInMilliseconds)
+        assertEquals(WaitingStatus.NONE, viewModel.uiState.value.waitingStatus)
+        assertTrue(viewModel.uiState.value.isActionButtonsVisible)
+        assertEquals("No internet connection", viewModel.uiState.value.errorMessage)
+
+        val retrySlot = slot<NewSolveResult>()
+        coEvery { sendSolveResultUseCase(capture(retrySlot)) } returns BaseResult.Success(Unit)
+
+        viewModel.sendSolveResult()
+
+        assertEquals(12_500L, retrySlot.captured.timeInMilliseconds)
+        assertEquals(Penalty.PLUS_TWO, retrySlot.captured.penalty)
+        assertEquals("", viewModel.uiState.value.typingState.inputTimeText)
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `incoming heartbeat snapshot during in-flight sendSolveResult keeps WAITING_FOR_OTHERS`() = runTest {
+        val viewModel = createViewModel()
+        val solve1 = Solve(1, Scramble("R U R' U'", "<svg/>"), emptyList())
+        val activeSession = RoomSession(
+            roomId = "room-1",
+            roomName = "Test Room",
+            event = Event.THREE_BY_THREE,
+            administratorUid = "uid-admin",
+            administratorName = "Admin",
+            currentSolveNumber = 1,
+            currentSolve = solve1,
+            isCurrentRoundReady = true,
+            acknowledgedUsersCount = 2,
+            requiredAckUsersCount = 2,
+            hasCurrentUserAcknowledged = true,
+            areAllConnectedUsersFinishedCurrentSolve = false,
+            hasStaleUsers = false,
+            isAdminStaleOrAbsent = false,
+            connectedUsers = listOf(
+                RoomParticipant("uid-admin", "Admin", isAdmin = true),
+                RoomParticipant("uid-2", "Bob", isAdmin = false)
+            ),
+            allParticipantNames = mapOf("uid-admin" to "Admin", "uid-2" to "Bob"),
+            usersLimit = 10
+        )
+        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Active(activeSession)))
+
+        viewModel.toggleTimerMode(TimerMode.TYPING)
+        viewModel.updateTypingInputTimeText("950")
+
+        val submitDeferred = CompletableDeferred<BaseResult<Unit>>()
+        coEvery { sendSolveResultUseCase(any()) } coAnswers { submitDeferred.await() }
+
+        viewModel.sendSolveResult()
+        assertEquals(WaitingStatus.WAITING_FOR_OTHERS, viewModel.uiState.value.waitingStatus)
+
+        // Incoming heartbeat snapshot while submission is still in flight
+        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Active(activeSession)))
+
+        assertEquals(WaitingStatus.WAITING_FOR_OTHERS, viewModel.uiState.value.waitingStatus)
+        assertTrue(viewModel.uiState.value.isWaitingForNewScramble)
+
+        submitDeferred.complete(BaseResult.Success(Unit))
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `sendSolveResult RoundAlreadyAdvancedException does not clobber new round SYNCING_SCRAMBLE state`() = runTest {
+        val viewModel = createViewModel()
+        val solve1 = Solve(1, Scramble("R U", "<svg/>"), emptyList())
+        val solve2 = Solve(2, Scramble("F D", "<svg/>"), emptyList())
+        val round1Session = RoomSession(
+            roomId = "room-1",
+            roomName = "Test Room",
+            event = Event.THREE_BY_THREE,
+            administratorUid = "uid-admin",
+            administratorName = "Admin",
+            currentSolveNumber = 1,
+            currentSolve = solve1,
+            isCurrentRoundReady = true,
+            acknowledgedUsersCount = 2,
+            requiredAckUsersCount = 2,
+            hasCurrentUserAcknowledged = true,
+            areAllConnectedUsersFinishedCurrentSolve = false,
+            hasStaleUsers = false,
+            isAdminStaleOrAbsent = false,
+            connectedUsers = listOf(
+                RoomParticipant("uid-admin", "Admin", isAdmin = true),
+                RoomParticipant("uid-2", "Bob", isAdmin = false)
+            ),
+            allParticipantNames = mapOf("uid-admin" to "Admin", "uid-2" to "Bob"),
+            usersLimit = 10
+        )
+        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Active(round1Session)))
+
+        viewModel.toggleTimerMode(TimerMode.TYPING)
+        viewModel.updateTypingInputTimeText("1100")
+
+        val submitDeferred = CompletableDeferred<BaseResult<Unit>>()
+        coEvery { sendSolveResultUseCase(any()) } coAnswers { submitDeferred.await() }
+
+        viewModel.sendSolveResult()
+
+        // New round arrives while round 1 submission is still in flight and is syncing scramble
+        sessionFlow.emit(
+            BaseResult.Success(
+                RoomSessionEvent.Active(
+                    round1Session.copy(
+                        currentSolveNumber = 2,
+                        currentSolve = solve2,
+                        isCurrentRoundReady = false,
+                        acknowledgedUsersCount = 1,
+                        requiredAckUsersCount = 2,
+                        hasCurrentUserAcknowledged = true
+                    )
+                )
+            )
+        )
+        assertEquals(WaitingStatus.SYNCING_SCRAMBLE, viewModel.uiState.value.waitingStatus)
+
+        submitDeferred.complete(BaseResult.Error(RoomException.RoundAlreadyAdvancedException))
+
+        assertEquals(WaitingStatus.SYNCING_SCRAMBLE, viewModel.uiState.value.waitingStatus)
+        assertTrue(viewModel.uiState.value.isWaitingForNewScramble)
+        assertEquals("Round has already advanced", viewModel.uiState.value.errorMessage)
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `background and foreground within grace period resumes heartbeat without disconnecting`() = runTest {
+        val viewModel = createViewModel()
+
+        fakeElapsedRealtimeMs = 10_000L
+        viewModel.onAppBackgrounded()
+
+        fakeElapsedRealtimeMs = 10_000L + 30_000L
+        viewModel.onAppForegrounded()
+
+        assertEquals(null, viewModel.uiState.value.disconnectReason)
+        coVerify(exactly = 1) { sendHeartbeatUseCase("room-1") }
+        coVerify(exactly = 0) { leaveRoomUseCase("room-1") }
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `background and foreground after grace period elapsed under Doze immediately transitions to SESSION_EXPIRED`() = runTest {
+        val viewModel = createViewModel()
+
+        fakeElapsedRealtimeMs = 10_000L
+        viewModel.onAppBackgrounded()
+
+        // Simulate App Freezer / Doze where delay() paused while monotonic clock advanced past grace period
+        fakeElapsedRealtimeMs = 10_000L + RoomViewModel.BACKGROUND_GRACE_PERIOD_MS + 5_000L
+        viewModel.onAppForegrounded()
+
+        assertEquals(RoomDisconnectReason.SESSION_EXPIRED, viewModel.uiState.value.disconnectReason)
+        coVerify(exactly = 0) { sendHeartbeatUseCase("room-1") }
+        coVerify(exactly = 1) { leaveRoomUseCase("room-1") }
+    }
+
+    @Test
+    fun `initial onAppForegrounded without prior onAppBackgrounded does not send extra heartbeat`() = runTest {
+        val viewModel = createViewModel()
+
+        viewModel.onAppForegrounded()
+
+        coVerify(exactly = 0) { sendHeartbeatUseCase("room-1") }
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `PermissionDeniedException maps to user-facing permission error message`() = runTest {
+        coEvery { joinRoomUseCase("room-1") } returns BaseResult.Error(RoomException.PermissionDeniedException)
+
+        val viewModel = createViewModel()
+
+        assertEquals(
+            "You don't have permission to perform this action",
+            viewModel.uiState.value.errorMessage
+        )
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `connectToRoom failure with RoomFullException surfaces message and does not start observer`() = runTest {
+        coEvery { joinRoomUseCase("room-1") } returns BaseResult.Error(RoomException.RoomFullException)
+
+        val viewModel = createViewModel()
+
+        assertEquals("Room is full", viewModel.uiState.value.errorMessage)
+        coVerify(exactly = 0) { observeRoomSessionUseCase("room-1") }
+        coVerify(exactly = 0) { leaveRoomUseCase("room-1") }
+        viewModel.leaveRoom()
+        coVerify(exactly = 0) { leaveRoomUseCase("room-1") }
+    }
+
+    @Test
+    fun `forceNewRound invokes useCase, closes management sheet, and prewarms scramble`() = runTest {
+        val viewModel = createViewModel()
+        viewModel.toggleManagementSheet(true)
+        assertTrue(viewModel.uiState.value.isManagementSheetOpen)
+
+        viewModel.forceNewRound()
+
+        assertFalse(viewModel.uiState.value.isForcingNewRound)
+        assertFalse(viewModel.uiState.value.isManagementSheetOpen)
+        coVerify(exactly = 1) { forceNewRoundUseCase("room-1", Event.THREE_BY_THREE) }
+        coVerify(exactly = 1) { prewarmScrambleUseCase(Event.THREE_BY_THREE) }
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `removeUser invokes useCase for admin and ignores non-admin caller`() = runTest {
+        val adminVm = createViewModel()
+        adminVm.removeUser("uid-2")
+        coVerify(exactly = 1) { removeUserUseCase("room-1", "uid-2") }
+        adminVm.leaveRoom()
+
+        every { userProvider.userUid } returns flowOf("uid-member")
+        val memberVm = createViewModel()
+        memberVm.removeUser("uid-2")
+        coVerify(exactly = 1) { removeUserUseCase("room-1", "uid-2") }
+        memberVm.leaveRoom()
+    }
+
+    @Test
+    fun `transferAdminRights closes management sheet on success and shows message on UserNotInRoomException`() = runTest {
+        val viewModel = createViewModel()
+        viewModel.toggleManagementSheet(true)
+
+        viewModel.transferAdminRights("uid-2")
+
+        assertFalse(viewModel.uiState.value.isManagementSheetOpen)
+        coVerify(exactly = 1) { transferAdminRightsUseCase("room-1", "uid-2") }
+
+        coEvery { transferAdminRightsUseCase("room-1", "uid-3") } returns
+            BaseResult.Error(RoomException.UserNotInRoomException)
+        viewModel.transferAdminRights("uid-3")
+        assertEquals("Selected participant is no longer active in the room", viewModel.uiState.value.errorMessage)
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `loadOlderSolves paginates older solves and updates hasMoreHistory`() = runTest {
+        val initialBatch = (51..150).map { Solve(it, Scramble("R U $it", null), emptyList()) }
+        val olderPage = (1..50).map { Solve(it, Scramble("F D $it", null), emptyList()) }
+
+        coEvery {
+            fetchSolvesHistoryUseCase("room-1", beforeSolveNumber = null, limit = RoomViewModel.INITIAL_HISTORY_LIMIT)
+        } returns BaseResult.Success(initialBatch)
+        coEvery {
+            fetchSolvesHistoryUseCase("room-1", beforeSolveNumber = 51, limit = RoomViewModel.HISTORY_PAGE_SIZE)
+        } returns BaseResult.Success(olderPage)
+
+        val viewModel = createViewModel()
+        assertTrue(viewModel.uiState.value.hasMoreHistory)
+        assertEquals(100, viewModel.uiState.value.solves.size)
+
+        viewModel.loadOlderSolves()
+
+        assertEquals(150, viewModel.uiState.value.solves.size)
+        assertFalse(viewModel.uiState.value.hasMoreHistory)
+        assertFalse(viewModel.uiState.value.isLoadingHistory)
+        coVerify(exactly = 1) {
+            fetchSolvesHistoryUseCase("room-1", beforeSolveNumber = 51, limit = RoomViewModel.HISTORY_PAGE_SIZE)
+        }
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `CONNECTED_ELSEWHERE disconnects cleanly without clearing the other session`() = runTest {
+        val viewModel = createViewModel()
+
+        sessionFlow.emit(BaseResult.Success(RoomSessionEvent.Disconnected(RoomDisconnectReason.CONNECTED_ELSEWHERE)))
+
+        assertEquals(RoomDisconnectReason.CONNECTED_ELSEWHERE, viewModel.uiState.value.disconnectReason)
+        coVerify(exactly = 0) { leaveRoomUseCase("room-1") }
+
+        var exited = false
+        viewModel.leaveRoom { exited = true }
+        assertTrue(exited)
+        coVerify(exactly = 0) { leaveRoomUseCase("room-1") }
+    }
+
+    @Test
+    fun `mid-round joiner not required to ack does not call acknowledgeScrambleUseCase`() = runTest {
+        every { userProvider.userUid } returns flowOf("uid-late")
+        val viewModel = createViewModel()
+
+        sessionFlow.emit(
+            BaseResult.Success(
+                RoomSessionEvent.Active(
+                    RoomSession(
+                        roomId = "room-1",
+                        roomName = "Test Room",
+                        event = Event.THREE_BY_THREE,
+                        administratorUid = "uid-admin",
+                        administratorName = "Admin",
+                        currentSolveNumber = 3,
+                        currentSolve = Solve(3, Scramble("R U", "<svg/>"), emptyList()),
+                        isCurrentRoundReady = true,
+                        acknowledgedUsersCount = 1,
+                        requiredAckUsersCount = 1,
+                        hasCurrentUserAcknowledged = false,
+                        isCurrentUserRequiredToAck = false,
+                        areAllConnectedUsersFinishedCurrentSolve = false,
+                        hasStaleUsers = false,
+                        isAdminStaleOrAbsent = false,
+                        connectedUsers = listOf(
+                            RoomParticipant("uid-admin", "Admin", isAdmin = true),
+                            RoomParticipant("uid-late", "Late", isAdmin = false)
+                        ),
+                        allParticipantNames = mapOf("uid-admin" to "Admin", "uid-late" to "Late"),
+                        usersLimit = 10
+                    )
+                )
+            )
+        )
+
+        coVerify(exactly = 0) { acknowledgeScrambleUseCase("room-1", any()) }
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `startTimer and stopTimer update uiState runnerState and final time without per-tick uiState spam`() = runTest {
+        val viewModel = createViewModel()
+
+        viewModel.startTimer()
+        assertEquals(com.kerymov.ui_room.utils.TimerRunnerState.ACTIVE, viewModel.uiState.value.timerState.runnerState)
+
+        viewModel.stopTimer()
+        assertEquals(com.kerymov.ui_room.utils.TimerRunnerState.STOPPED, viewModel.uiState.value.timerState.runnerState)
+        assertEquals(viewModel.liveTimerMillis.value, viewModel.uiState.value.timerState.timeInMilliseconds)
         viewModel.leaveRoom()
     }
 }
