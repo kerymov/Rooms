@@ -3,9 +3,11 @@ package com.kerymov.data_room.dataSources
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
+import com.kerymov.data_core.firestore.FirestoreSnapshot
+import com.kerymov.data_core.firestore.getFromServer
+import com.kerymov.data_core.firestore.observeSnapshot
 import com.kerymov.data_room.models.ConnectedUserFirestoreDto
 import com.kerymov.data_room.models.LiveRoomFirestoreDto
 import com.kerymov.data_room.models.SolveFirestoreDto
@@ -15,9 +17,9 @@ import com.kerymov.data_room.models.mappers.activeUsers
 import com.kerymov.data_room.models.mappers.isAdminStaleOrAbsent
 import com.kerymov.data_room.models.mappers.isValidParticipant
 import com.kerymov.domain_common_speedcubing.models.Penalty
-import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.tasks.await
 import javax.inject.Inject
@@ -42,83 +44,47 @@ class RemoteRoomDataSource @Inject constructor(
     private fun userSessionDoc(uid: String) =
         firestore.collection(USER_SESSIONS_COLLECTION).document(uid)
 
-    fun observeRoom(roomId: String): Flow<LiveRoomFirestoreDto?> = callbackFlow {
-        // Use MetadataChanges.INCLUDE + ignore isFromCache snapshots because all room mutations
-        // run inside Firestore server transactions (which bypass local cache). Ignoring cache-only
-        // snapshots prevents stale room state or missing-doc cache hits from firing on attach,
-        // while MetadataChanges.INCLUDE guarantees a server snapshot always fires when synced.
-        val registration = roomDoc(roomId).addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
-            if (error != null) {
-                close(error)
-                return@addSnapshotListener
-            }
-
-            if (snapshot == null) {
-                trySend(null)
-                return@addSnapshotListener
-            }
-
-            if (snapshot.metadata.isFromCache) {
-                return@addSnapshotListener
-            }
-
+    fun observeRoom(roomId: String): Flow<FirestoreSnapshot<LiveRoomFirestoreDto?>> {
+        // Exposes MetadataChanges.INCLUDE snapshots (including isFromCache / hasPendingWrites).
+        // RoomRepositoryImpl strictly guards disconnect/deletion evaluation on !isFromCache so
+        // stale local cache from server transactions can never trigger false disconnects.
+        return roomDoc(roomId).observeSnapshot { snapshot ->
             if (!snapshot.exists()) {
-                trySend(null)
+                null
             } else {
-                val room = snapshot.toObject(LiveRoomFirestoreDto::class.java)?.copy(id = snapshot.id)
-                trySend(room)
+                snapshot.toObject(LiveRoomFirestoreDto::class.java)?.copy(id = snapshot.id)
             }
-        }
-
-        awaitClose { registration.remove() }
-    }.distinctUntilChanged()
-
-    fun observeCurrentSolve(roomId: String, solveNumber: Int): Flow<SolveFirestoreDto?> = callbackFlow {
-        val registration = solveDoc(roomId, solveNumber).addSnapshotListener { snapshot, error ->
-            if (error != null) {
-                close(error)
-                return@addSnapshotListener
-            }
-
-            if (snapshot == null || !snapshot.exists()) {
-                trySend(null)
-            } else {
-                trySend(snapshot.toObject(SolveFirestoreDto::class.java))
-            }
-        }
-
-        awaitClose { registration.remove() }
+        }.distinctUntilChanged()
     }
 
-    fun observeUserSession(uid: String): Flow<UserSessionFirestoreDto?> = callbackFlow {
-        // Use MetadataChanges.INCLUDE + ignore isFromCache snapshots because joinRoom/leaveRoom
-        // execute via Firestore server transactions and do not update local persistence cache.
-        // Without this, re-attaching the listener after leaving/getting kicked from Room A emits
-        // the cached activeRoomId="roomA" and falsely triggers CONNECTED_ELSEWHERE in Room B.
-        val registration = userSessionDoc(uid).addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
-            if (error != null) {
-                close(error)
-                return@addSnapshotListener
-            }
-
-            if (snapshot == null) {
-                trySend(null)
-                return@addSnapshotListener
-            }
-
-            if (snapshot.metadata.isFromCache) {
-                return@addSnapshotListener
-            }
-
+    fun observeCurrentSolve(roomId: String, solveNumber: Int): Flow<FirestoreSnapshot<SolveFirestoreDto?>> {
+        return solveDoc(roomId, solveNumber).observeSnapshot { snapshot ->
             if (!snapshot.exists()) {
-                trySend(null)
+                null
             } else {
-                trySend(snapshot.toObject(UserSessionFirestoreDto::class.java))
+                snapshot.toObject(SolveFirestoreDto::class.java)
             }
-        }
+        }.distinctUntilChanged()
+    }
 
-        awaitClose { registration.remove() }
-    }.distinctUntilChanged()
+    fun observeUserSession(uid: String): Flow<FirestoreSnapshot<UserSessionFirestoreDto?>> {
+        // Exposes MetadataChanges.INCLUDE snapshots; RoomRepositoryImpl ignores cached
+        // activeRoomId values when evaluating CONNECTED_ELSEWHERE.
+        return userSessionDoc(uid).observeSnapshot { snapshot ->
+            if (!snapshot.exists()) {
+                null
+            } else {
+                snapshot.toObject(UserSessionFirestoreDto::class.java)
+            }
+        }.distinctUntilChanged()
+    }
+
+    suspend fun probeRoomSessionFromServer(roomId: String, uid: String) = coroutineScope {
+        val roomProbe = async { roomDoc(roomId).getFromServer { Unit } }
+        val sessionProbe = async { userSessionDoc(uid).getFromServer { Unit } }
+        roomProbe.await()
+        sessionProbe.await()
+    }
 
     suspend fun fetchSolvesHistory(
         roomId: String,

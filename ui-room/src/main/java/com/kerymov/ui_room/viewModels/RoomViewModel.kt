@@ -8,6 +8,9 @@ import com.kerymov.domain_common_speedcubing.models.Penalty
 import com.kerymov.domain_common_speedcubing.utils.PenaltyManager
 import com.kerymov.domain_core.exceptions.AppException
 import com.kerymov.domain_core.exceptions.CommonException
+import com.kerymov.domain_core.sync.NetworkMonitor
+import com.kerymov.domain_core.sync.SyncStateCombiner
+import com.kerymov.domain_core.sync.SyncStatus
 import com.kerymov.domain_core.user.UserProvider
 import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_core.utils.coroutines.ApplicationScope
@@ -34,6 +37,8 @@ import com.kerymov.ui_common_speedcubing.mappers.mapToUiModel
 import com.kerymov.ui_common_speedcubing.models.PenaltyUi
 import com.kerymov.ui_common_speedcubing.models.SolveUi
 import com.kerymov.ui_common_speedcubing.utils.TimerPenaltyManager
+import com.kerymov.ui_core.models.SyncStatusUi
+import com.kerymov.ui_core.models.mappers.toUiModel
 import com.kerymov.ui_room.mappers.mapToDomainModel
 import com.kerymov.ui_room.mappers.mapToUiModel
 import com.kerymov.ui_room.models.NewSolveResultUi
@@ -51,6 +56,7 @@ import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -58,6 +64,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -163,6 +171,7 @@ data class RoomUiState(
     val isForcingNewRound: Boolean = false,
     val isSubmittingResult: Boolean = false,
     val isReconnecting: Boolean = false,
+    val syncStatusUi: SyncStatusUi = SyncStatusUi.Hidden,
     val hasMoreHistory: Boolean = false,
     val isLoadingHistory: Boolean = false,
     val connectedParticipants: List<RoomParticipantUi> = emptyList(),
@@ -200,6 +209,7 @@ class RoomViewModel @AssistedInject constructor(
     private val removeUserUseCase: RemoveUserUseCase,
     private val transferAdminRightsUseCase: TransferAdminRightsUseCase,
     private val prewarmScrambleUseCase: PrewarmScrambleUseCase,
+    private val networkMonitor: NetworkMonitor,
     @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
     @ApplicationScope private val applicationScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
 ) : ViewModel() {
@@ -233,7 +243,9 @@ class RoomViewModel @AssistedInject constructor(
 
     private val jobLock = Any()
     private var timerJob: Job? = null
+    private var connectJob: Job? = null
     private var observeSessionJob: Job? = null
+    private var autoReconnectJoinJob: Job? = null
     private var heartbeatJob: Job? = null
     private var pruningJob: Job? = null
     private var backgroundDisconnectJob: Job? = null
@@ -260,105 +272,181 @@ class RoomViewModel @AssistedInject constructor(
 
     private fun connectToRoom() {
         if (hasExitedRoom.get()) return
-        hasInitiatedJoin.set(true)
-        viewModelScope.launch(ioDispatcher) {
-            val uid = userProvider.userUid.firstOrNull().orEmpty()
-            _uiState.update { it.copy(currentUserUid = uid) }
+        val jobToStart = synchronized(jobLock) {
+            connectJob?.cancel()
+            val newJob = viewModelScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+                val uid = userProvider.userUid.firstOrNull().orEmpty()
+                _uiState.update { it.copy(currentUserUid = uid) }
 
-            if (hasExitedRoom.get()) {
-                if (hasInitiatedJoin.compareAndSet(true, false)) {
-                    launchLeaveRoomOnAppScope()
-                }
-                return@launch
-            }
+                if (hasExitedRoom.get()) return@launch
 
-            when (val joinResult = joinRoomUseCase(roomDetails.id)) {
-                is BaseResult.Success -> {
-                    if (hasExitedRoom.get()) {
-                        hasInitiatedJoin.set(false)
-                        launchLeaveRoomOnAppScope()
-                        return@launch
-                    }
-                    isConnectedToRoom.set(true)
-                    loadInitialHistory()
-                    startObservingRoomSession()
-                    if (isInBackground.get()) {
-                        handleJoinedWhileInBackground()
-                    } else {
-                        startHeartbeatLoop()
-                        startStaleUserPruningLoop()
-                    }
-                }
-
-                is BaseResult.Error -> {
-                    hasInitiatedJoin.set(false)
+                // Fail fast when offline instead of waiting ~8-10s for Firestore's runTransaction timeout.
+                if (!networkMonitor.isOnline.first()) {
                     _uiState.update {
-                        it.copy(errorMessage = joinResult.exception.toUserMessage("Failed to join room"))
+                        it.copy(
+                            syncStatusUi = SyncStatusUi.WaitingForNetwork,
+                            errorMessage = null
+                        )
+                    }
+                    scheduleAutoReconnectJoin()
+                    return@launch
+                }
+
+                hasInitiatedJoin.set(true)
+                _uiState.update {
+                    it.copy(
+                        syncStatusUi = SyncStatusUi.Updating,
+                        errorMessage = null
+                    )
+                }
+
+                val joinNetworkWatcher = launch {
+                    val stallFallbackJob = launch {
+                        delay(SyncStateCombiner.DEFAULT_CACHE_SYNC_TIMEOUT_MS)
+                        if (!isConnectedToRoom.get() && !hasExitedRoom.get()) {
+                            _uiState.update { it.copy(syncStatusUi = SyncStatusUi.WaitingForNetwork) }
+                        }
+                    }
+                    try {
+                        networkMonitor.isOnline
+                            .distinctUntilChanged()
+                            .collectLatest { online ->
+                                if (!online) {
+                                    delay(SyncStateCombiner.DEFAULT_OFFLINE_DEBOUNCE_MS)
+                                    if (!isConnectedToRoom.get() && !hasExitedRoom.get()) {
+                                        _uiState.update { it.copy(syncStatusUi = SyncStatusUi.WaitingForNetwork) }
+                                    }
+                                } else if (!isConnectedToRoom.get() && !hasExitedRoom.get()) {
+                                    _uiState.update { it.copy(syncStatusUi = SyncStatusUi.Updating) }
+                                }
+                            }
+                    } finally {
+                        stallFallbackJob.cancel()
+                    }
+                }
+
+                val joinResult = try {
+                    joinRoomUseCase(roomDetails.id)
+                } finally {
+                    joinNetworkWatcher.cancel()
+                }
+
+                when (joinResult) {
+                    is BaseResult.Success -> {
+                        if (hasExitedRoom.get()) {
+                            hasInitiatedJoin.set(false)
+                            launchLeaveRoomOnAppScope()
+                            return@launch
+                        }
+                        isConnectedToRoom.set(true)
+                        loadInitialHistory()
+                        startObservingRoomSession()
+                        if (isInBackground.get()) {
+                            handleJoinedWhileInBackground()
+                        } else {
+                            startHeartbeatLoop()
+                            startStaleUserPruningLoop()
+                        }
+                    }
+
+                    is BaseResult.Error -> {
+                        hasInitiatedJoin.set(false)
+                        if (joinResult.exception is CommonException.ConnectionException) {
+                            _uiState.update {
+                                it.copy(
+                                    syncStatusUi = SyncStatusUi.WaitingForNetwork,
+                                    errorMessage = null
+                                )
+                            }
+                            scheduleAutoReconnectJoin()
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    syncStatusUi = SyncStatusUi.Hidden,
+                                    errorMessage = joinResult.exception.toUserMessage("Failed to join room")
+                                )
+                            }
+                        }
                     }
                 }
             }
+            connectJob = newJob
+            newJob
         }
+        jobToStart.start()
     }
 
     fun reconnect() {
         if (hasExitedRoom.get() || _uiState.value.isReconnecting) return
 
-        _uiState.update { it.copy(isReconnecting = true, errorMessage = null) }
-        hasInitiatedJoin.set(true)
-        viewModelScope.launch(ioDispatcher) {
-            val uid = userProvider.userUid.firstOrNull().orEmpty()
-            if (hasExitedRoom.get()) {
-                if (hasInitiatedJoin.compareAndSet(true, false)) {
-                    launchLeaveRoomOnAppScope()
-                }
-                return@launch
-            }
+        val jobToStart = synchronized(jobLock) {
+            connectJob?.cancel()
+            connectJob = null
+            autoReconnectJoinJob?.cancel()
+            autoReconnectJoinJob = null
 
-            when (val joinResult = joinRoomUseCase(roomDetails.id)) {
-                is BaseResult.Success -> {
-                    if (hasExitedRoom.get()) {
-                        hasInitiatedJoin.set(false)
+            _uiState.update { it.copy(isReconnecting = true, errorMessage = null) }
+            hasInitiatedJoin.set(true)
+
+            val newJob = viewModelScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+                val uid = userProvider.userUid.firstOrNull().orEmpty()
+                if (hasExitedRoom.get()) {
+                    if (hasInitiatedJoin.compareAndSet(true, false)) {
                         launchLeaveRoomOnAppScope()
-                        return@launch
                     }
-                    lastSeenSolveNumber = 0
-                    publishingForExpectedSolveNumber = null
-                    acknowledgedSolveNumbers.clear()
-                    isInitialHistoryLoaded.set(false)
-                    isConnectedToRoom.set(true)
-                    _uiState.update { state ->
-                        state.copy(
-                            currentUserUid = uid.ifBlank { state.currentUserUid },
-                            disconnectReason = null,
-                            isReconnecting = false,
-                            errorMessage = null
-                        )
-                    }
-                    resetTimerAndTypingStates()
-                    if (_uiState.value.timerMode == TimerMode.TIMER) {
-                        getTimerRunnerState()
-                    }
-                    loadInitialHistory()
-                    startObservingRoomSession()
-                    if (isInBackground.get()) {
-                        handleJoinedWhileInBackground()
-                    } else {
-                        startHeartbeatLoop()
-                        startStaleUserPruningLoop()
-                    }
+                    return@launch
                 }
 
-                is BaseResult.Error -> {
-                    hasInitiatedJoin.set(false)
-                    _uiState.update { state ->
-                        state.copy(
-                            isReconnecting = false,
-                            errorMessage = joinResult.exception.toUserMessage("Failed to reconnect")
-                        )
+                when (val joinResult = joinRoomUseCase(roomDetails.id)) {
+                    is BaseResult.Success -> {
+                        if (hasExitedRoom.get()) {
+                            hasInitiatedJoin.set(false)
+                            launchLeaveRoomOnAppScope()
+                            return@launch
+                        }
+                        latestSession = null
+                        lastSeenSolveNumber = 0
+                        publishingForExpectedSolveNumber = null
+                        acknowledgedSolveNumbers.clear()
+                        isInitialHistoryLoaded.set(false)
+                        isConnectedToRoom.set(true)
+                        _uiState.update { state ->
+                            state.copy(
+                                currentUserUid = uid.ifBlank { state.currentUserUid },
+                                disconnectReason = null,
+                                isReconnecting = false,
+                                errorMessage = null
+                            )
+                        }
+                        resetTimerAndTypingStates()
+                        if (_uiState.value.timerMode == TimerMode.TIMER) {
+                            getTimerRunnerState()
+                        }
+                        loadInitialHistory()
+                        startObservingRoomSession()
+                        if (isInBackground.get()) {
+                            handleJoinedWhileInBackground()
+                        } else {
+                            startHeartbeatLoop()
+                            startStaleUserPruningLoop()
+                        }
+                    }
+
+                    is BaseResult.Error -> {
+                        hasInitiatedJoin.set(false)
+                        _uiState.update { state ->
+                            state.copy(
+                                isReconnecting = false,
+                                errorMessage = joinResult.exception.toUserMessage("Failed to reconnect")
+                            )
+                        }
                     }
                 }
             }
+            connectJob = newJob
+            newJob
         }
+        jobToStart.start()
     }
 
     private fun loadInitialHistory() {
@@ -447,24 +535,84 @@ class RoomViewModel @AssistedInject constructor(
         }
     }
 
+    private fun scheduleAutoReconnectJoin() {
+        val jobToStart = synchronized(jobLock) {
+            if (autoReconnectJoinJob?.isActive == true) return
+            val newJob = viewModelScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+                val currentlyOnline = networkMonitor.isOnline.first()
+                if (currentlyOnline) {
+                    delay(AUTO_RECONNECT_ONLINE_RETRY_DELAY_MS)
+                } else {
+                    networkMonitor.isOnline.first { it }
+                }
+                synchronized(jobLock) {
+                    if (autoReconnectJoinJob === coroutineContext[Job]) {
+                        autoReconnectJoinJob = null
+                    }
+                }
+                if (hasExitedRoom.get() || isConnectedToRoom.get() || _uiState.value.disconnectReason != null) {
+                    return@launch
+                }
+                _uiState.update { it.copy(syncStatusUi = SyncStatusUi.Updating) }
+                connectToRoom()
+            }
+            autoReconnectJoinJob = newJob
+            newJob
+        }
+        jobToStart.start()
+    }
+
     private fun startObservingRoomSession() {
         synchronized(jobLock) {
             observeSessionJob?.cancel()
             observeSessionJob = viewModelScope.launch(ioDispatcher) {
-                observeRoomSessionUseCase(roomDetails.id).collect { result ->
-                    when (result) {
-                        is BaseResult.Success -> {
-                            when (val event = result.data) {
-                                is RoomSessionEvent.Active -> handleActiveSession(event.session)
-                                is RoomSessionEvent.Disconnected -> handleDisconnected(event.reason)
-                            }
-                        }
+                observeRoomSessionUseCase(roomDetails.id).collect { syncedData ->
+                    val status = syncedData.syncState.status
+                    val previousSyncStatus = _uiState.value.syncStatusUi
+                    val nextSyncStatusUi = when {
+                        _uiState.value.disconnectReason != null -> SyncStatusUi.Hidden
+                        status is SyncStatus.InitialLoading &&
+                            latestSession == null &&
+                            previousSyncStatus is SyncStatusUi.Updating -> SyncStatusUi.Updating
+                        else -> syncedData.syncState.toUiModel()
+                    }
 
-                        is BaseResult.Error -> {
+                    _uiState.update { state ->
+                        state.copy(syncStatusUi = nextSyncStatusUi)
+                    }
+
+                    // Automatically send a fresh heartbeat when recovering from WaitingForNetwork
+                    // while foregrounded and receiving a live sync/synced status.
+                    if (previousSyncStatus is SyncStatusUi.WaitingForNetwork &&
+                        nextSyncStatusUi !is SyncStatusUi.WaitingForNetwork &&
+                        (status is SyncStatus.Syncing || status is SyncStatus.Synced) &&
+                        !isInBackground.get() &&
+                        isConnectedToRoom.get() &&
+                        !hasExitedRoom.get() &&
+                        _uiState.value.disconnectReason == null
+                    ) {
+                        viewModelScope.launch(ioDispatcher) { sendHeartbeatAndHandleResult() }
+                    }
+
+                    if (status is SyncStatus.Error) {
+                        if (status.exception !is CommonException.ConnectionException) {
                             _uiState.update {
-                                it.copy(errorMessage = result.exception.toUserMessage("Connection error"))
+                                it.copy(
+                                    errorMessage = status.exception.toUserMessage("Connection error")
+                                )
                             }
                         }
+                        return@collect
+                    }
+
+                    when (val event = syncedData.data) {
+                        is RoomSessionEvent.Active -> {
+                            if (event.session != latestSession) {
+                                handleActiveSession(event.session)
+                            }
+                        }
+                        is RoomSessionEvent.Disconnected -> handleDisconnected(event.reason)
+                        null -> Unit
                     }
                 }
             }
@@ -586,6 +734,7 @@ class RoomViewModel @AssistedInject constructor(
             state.copy(
                 disconnectReason = reason,
                 isReconnecting = false,
+                syncStatusUi = SyncStatusUi.Hidden,
                 isManagementSheetOpen = false,
                 isResultsSheetOpen = false,
                 isExitConfirmationDialogShown = false,
@@ -918,8 +1067,12 @@ class RoomViewModel @AssistedInject constructor(
 
     private fun stopBackgroundLoops() {
         synchronized(jobLock) {
+            connectJob?.cancel()
+            connectJob = null
             observeSessionJob?.cancel()
             observeSessionJob = null
+            autoReconnectJoinJob?.cancel()
+            autoReconnectJoinJob = null
             heartbeatJob?.cancel()
             heartbeatJob = null
             pruningJob?.cancel()
@@ -1148,5 +1301,6 @@ class RoomViewModel @AssistedInject constructor(
         const val STALE_PRUNE_COOLDOWN_MS = 15_000L
         const val INITIAL_HISTORY_LIMIT = 100
         const val HISTORY_PAGE_SIZE = 50
+        const val AUTO_RECONNECT_ONLINE_RETRY_DELAY_MS = 2_000L
     }
 }

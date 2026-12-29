@@ -31,6 +31,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.Date
+import java.util.concurrent.Executor
 
 class RemoteRoomDataSourceTest {
 
@@ -274,15 +275,21 @@ class RemoteRoomDataSourceTest {
     }
 
     @Test
-    fun `observeUserSession ignores stale cached snapshot from previous room and emits server snapshot`() = runTest {
+    fun `observeUserSession emits cache metadata followed by server snapshot`() = runTest {
         val listenerSlot = slot<EventListener<DocumentSnapshot>>()
         val registration = mockk<ListenerRegistration>(relaxed = true)
         every {
-            sessionDocRef.addSnapshotListener(MetadataChanges.INCLUDE, capture(listenerSlot))
+            sessionDocRef.addSnapshotListener(any<Executor>(), MetadataChanges.INCLUDE, capture(listenerSlot))
         } returns registration
 
-        val cacheMetadata = mockk<SnapshotMetadata> { every { isFromCache } returns true }
-        val serverMetadata = mockk<SnapshotMetadata> { every { isFromCache } returns false }
+        val cacheMetadata = mockk<SnapshotMetadata> {
+            every { isFromCache } returns true
+            every { hasPendingWrites() } returns false
+        }
+        val serverMetadata = mockk<SnapshotMetadata> {
+            every { isFromCache } returns false
+            every { hasPendingWrites() } returns false
+        }
 
         val staleCacheSnapshot = mockk<DocumentSnapshot> {
             every { metadata } returns cacheMetadata
@@ -298,27 +305,35 @@ class RemoteRoomDataSourceTest {
         }
 
         dataSource.observeUserSession("uid-1").test {
-            // Stale local cache snapshot from previous room must be skipped
             listenerSlot.captured.onEvent(staleCacheSnapshot, null)
-            // Fresh server snapshot must be delivered
-            listenerSlot.captured.onEvent(freshServerSnapshot, null)
+            val cached = awaitItem()
+            assertTrue(cached.isFromCache)
+            assertEquals("room-old", cached.data?.activeRoomId)
 
-            val emitted = awaitItem()
-            assertEquals("room-new", emitted?.activeRoomId)
+            listenerSlot.captured.onEvent(freshServerSnapshot, null)
+            val fresh = awaitItem()
+            assertFalse(fresh.isFromCache)
+            assertEquals("room-new", fresh.data?.activeRoomId)
             cancelAndIgnoreRemainingEvents()
         }
     }
 
     @Test
-    fun `observeRoom ignores stale cached snapshot and emits fresh server snapshot`() = runTest {
+    fun `observeRoom emits cache metadata followed by fresh server snapshot`() = runTest {
         val listenerSlot = slot<EventListener<DocumentSnapshot>>()
         val registration = mockk<ListenerRegistration>(relaxed = true)
         every {
-            roomDocRef.addSnapshotListener(MetadataChanges.INCLUDE, capture(listenerSlot))
+            roomDocRef.addSnapshotListener(any<Executor>(), MetadataChanges.INCLUDE, capture(listenerSlot))
         } returns registration
 
-        val cacheMetadata = mockk<SnapshotMetadata> { every { isFromCache } returns true }
-        val serverMetadata = mockk<SnapshotMetadata> { every { isFromCache } returns false }
+        val cacheMetadata = mockk<SnapshotMetadata> {
+            every { isFromCache } returns true
+            every { hasPendingWrites() } returns false
+        }
+        val serverMetadata = mockk<SnapshotMetadata> {
+            every { isFromCache } returns false
+            every { hasPendingWrites() } returns false
+        }
 
         val staleMissingCacheSnapshot = mockk<DocumentSnapshot> {
             every { metadata } returns cacheMetadata
@@ -333,12 +348,15 @@ class RemoteRoomDataSourceTest {
         }
 
         dataSource.observeRoom("room-1").test {
-            // Cache-only missing doc must NOT falsely trigger ROOM_DELETED (null)
             listenerSlot.captured.onEvent(staleMissingCacheSnapshot, null)
-            listenerSlot.captured.onEvent(freshServerSnapshot, null)
+            val cached = awaitItem()
+            assertTrue(cached.isFromCache)
+            assertEquals(null, cached.data)
 
-            val emitted = awaitItem()
-            assertEquals("room-1", emitted?.id)
+            listenerSlot.captured.onEvent(freshServerSnapshot, null)
+            val fresh = awaitItem()
+            assertFalse(fresh.isFromCache)
+            assertEquals("room-1", fresh.data?.id)
             cancelAndIgnoreRemainingEvents()
         }
     }

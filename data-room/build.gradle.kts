@@ -38,6 +38,7 @@ android {
 
 dependencies {
     implementation(project(":data-common-speedcubing"))
+    implementation(project(":data-core"))
     implementation(project(":domain-room"))
     implementation(project(":domain-core"))
 

@@ -2,6 +2,7 @@ package com.kerymov.data_rooms.repository
 
 import app.cash.turbine.test
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.kerymov.data_core.firestore.FirestoreSnapshot
 import com.kerymov.data_rooms.dataSources.RemoteRoomsDataSource
 import com.kerymov.data_rooms.dataSources.RoomAlreadyExistsFirestoreException
 import com.kerymov.data_rooms.dataSources.RoomNotFoundFirestoreException
@@ -11,6 +12,9 @@ import com.kerymov.data_rooms.models.RoomSettingsFirestoreDto
 import com.kerymov.data_rooms.utils.PasswordHasher
 import com.kerymov.domain_common_speedcubing.models.Event
 import com.kerymov.domain_core.exceptions.CommonException
+import com.kerymov.domain_core.sync.NetworkMonitor
+import com.kerymov.domain_core.sync.SyncStateCombiner
+import com.kerymov.domain_core.sync.SyncStatus
 import com.kerymov.domain_core.user.UserProvider
 import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_rooms.exceptions.RoomsException
@@ -22,22 +26,30 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class RoomsRepositoryImplTest {
 
     private lateinit var remoteDataSource: RemoteRoomsDataSource
     private lateinit var userProvider: UserProvider
     private lateinit var passwordHasher: PasswordHasher
+    private lateinit var isOnlineFlow: MutableStateFlow<Boolean>
+    private lateinit var networkMonitor: NetworkMonitor
     private lateinit var repository: RoomsRepositoryImpl
 
     @Before
@@ -45,8 +57,18 @@ class RoomsRepositoryImplTest {
         remoteDataSource = mockk()
         userProvider = mockk()
         passwordHasher = PasswordHasher()
+        isOnlineFlow = MutableStateFlow(true)
+        networkMonitor = object : NetworkMonitor {
+            override val isOnline = isOnlineFlow
+        }
 
-        every { remoteDataSource.observeRooms() } returns flowOf(emptyList())
+        every { remoteDataSource.observeRooms() } returns flowOf(
+            FirestoreSnapshot(
+                data = emptyList(),
+                isFromCache = false,
+                hasPendingWrites = false
+            )
+        )
         every { userProvider.userUid } returns flowOf("uid-admin")
         every { userProvider.username } returns flowOf("adminUser")
 
@@ -54,6 +76,8 @@ class RoomsRepositoryImplTest {
             remoteDataSource = remoteDataSource,
             userProvider = userProvider,
             passwordHasher = passwordHasher,
+            networkMonitor = networkMonitor,
+            syncStateCombiner = SyncStateCombiner(),
             dispatcher = Dispatchers.Unconfined
         )
     }
@@ -64,7 +88,7 @@ class RoomsRepositoryImplTest {
     }
 
     @Test
-    fun `allRooms emits mapped rooms from Firestore snapshots`() = runTest {
+    fun `allRooms emits Synced mapped rooms from server Firestore snapshots`() = runTest {
         val dto = RoomFirestoreDto(
             id = "room-1",
             name = "Main Room",
@@ -73,37 +97,168 @@ class RoomsRepositoryImplTest {
             isOpen = true,
             settings = RoomSettingsFirestoreDto(event = Event.FIVE_BY_FIVE.name, usersLimit = 50)
         )
-        every { remoteDataSource.observeRooms() } returns flowOf(listOf(dto))
+        every { remoteDataSource.observeRooms() } returns flowOf(
+            FirestoreSnapshot(
+                data = listOf(dto),
+                isFromCache = false,
+                hasPendingWrites = false
+            )
+        )
 
-        val repo = RoomsRepositoryImpl(remoteDataSource, userProvider, passwordHasher, Dispatchers.Unconfined)
+        val repo = RoomsRepositoryImpl(
+            remoteDataSource = remoteDataSource,
+            userProvider = userProvider,
+            passwordHasher = passwordHasher,
+            networkMonitor = networkMonitor,
+            dispatcher = Dispatchers.Unconfined
+        )
 
         repo.allRooms.test {
-            val result = awaitItem()
-            assertTrue(result is BaseResult.Success)
-            val rooms = (result as BaseResult.Success).data
+            val first = awaitItem()
+            val result = if (first.syncState.status == SyncStatus.InitialLoading) awaitItem() else first
+            assertEquals(SyncStatus.Synced, result.syncState.status)
+            assertTrue(result.isConfirmedFromServer)
+            val rooms = result.data.orEmpty()
             assertEquals(1, rooms.size)
             assertEquals("room-1", rooms[0].id)
             assertEquals("Main Room", rooms[0].name)
             assertEquals(Event.FIVE_BY_FIVE, rooms[0].event)
             assertEquals("uid-admin", rooms[0].administratorUid)
-            awaitComplete()
+            cancelAndIgnoreRemainingEvents()
         }
     }
 
     @Test
-    fun `allRooms emits Error when Firestore snapshot fails`() = runTest {
-        val firestoreException = mockk<FirebaseFirestoreException>()
-        every { firestoreException.code } returns FirebaseFirestoreException.Code.UNAVAILABLE
-        every { remoteDataSource.observeRooms() } returns flow { throw firestoreException }
+    fun `allRooms distinguishes empty offline cache from confirmed empty data`() = runTest {
+        isOnlineFlow.value = false
+        every { remoteDataSource.observeRooms() } returns flowOf(
+            FirestoreSnapshot(
+                data = emptyList(),
+                isFromCache = true,
+                hasPendingWrites = false
+            )
+        )
 
-        val repo = RoomsRepositoryImpl(remoteDataSource, userProvider, passwordHasher, Dispatchers.Unconfined)
+        val repo = RoomsRepositoryImpl(
+            remoteDataSource = remoteDataSource,
+            userProvider = userProvider,
+            passwordHasher = passwordHasher,
+            networkMonitor = networkMonitor,
+            dispatcher = Dispatchers.Unconfined
+        )
 
         repo.allRooms.test {
-            val result = awaitItem()
-            assertTrue(result is BaseResult.Error)
-            assertTrue((result as BaseResult.Error).exception is CommonException.ConnectionException)
-            awaitComplete()
+            var latest = awaitItem()
+            assertEquals(SyncStatus.InitialLoading, latest.syncState.status)
+            assertFalse(latest.isConfirmedFromServer)
+
+            advanceTimeBy(SyncStateCombiner.DEFAULT_OFFLINE_DEBOUNCE_MS)
+            runCurrent()
+
+            latest = expectMostRecentItem()
+            assertEquals(SyncStatus.Offline(hasCachedData = false), latest.syncState.status)
+            assertFalse(latest.isConfirmedFromServer)
+            cancelAndIgnoreRemainingEvents()
         }
+    }
+
+    @Test
+    fun `allRooms automatically retries when Firestore connection fails and network returns`() = runTest {
+        isOnlineFlow.value = false
+        val dto = RoomFirestoreDto(
+            id = "room-recovered",
+            name = "Recovered Room",
+            administratorUid = "uid-admin",
+            administratorName = "adminUser",
+            isOpen = true,
+            settings = RoomSettingsFirestoreDto(event = Event.THREE_BY_THREE.name, usersLimit = 10)
+        )
+        var attempts = 0
+        every { remoteDataSource.observeRooms() } answers {
+            attempts++
+            if (attempts == 1) {
+                flow {
+                    throw FirebaseFirestoreException(
+                        "unavailable",
+                        FirebaseFirestoreException.Code.UNAVAILABLE
+                    )
+                }
+            } else {
+                flowOf(
+                    FirestoreSnapshot(
+                        data = listOf(dto),
+                        isFromCache = false,
+                        hasPendingWrites = false
+                    )
+                )
+            }
+        }
+        coEvery { remoteDataSource.fetchRoomsFromServer() } returns listOf(dto)
+
+        val repo = RoomsRepositoryImpl(
+            remoteDataSource = remoteDataSource,
+            userProvider = userProvider,
+            passwordHasher = passwordHasher,
+            networkMonitor = networkMonitor,
+            dispatcher = Dispatchers.Unconfined
+        )
+
+        repo.allRooms.test {
+            runCurrent()
+            advanceTimeBy(SyncStateCombiner.DEFAULT_OFFLINE_DEBOUNCE_MS)
+            runCurrent()
+            assertEquals(SyncStatus.Offline(hasCachedData = false), expectMostRecentItem().syncState.status)
+
+            // Network comes back -> automatically resubscribes and recovers without manual Retry
+            isOnlineFlow.value = true
+            runCurrent()
+
+            val recovered = expectMostRecentItem()
+            assertEquals(SyncStatus.Synced, recovered.syncState.status)
+            assertEquals(listOf("room-recovered"), recovered.data?.map { it.id })
+            assertEquals(2, attempts)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `allRooms emits Error sync status on non-connection Firestore errors`() = runTest {
+        val permissionDenied = FirebaseFirestoreException(
+            "denied",
+            FirebaseFirestoreException.Code.PERMISSION_DENIED
+        )
+        every { remoteDataSource.observeRooms() } returns flow { throw permissionDenied }
+
+        val repo = RoomsRepositoryImpl(
+            remoteDataSource = remoteDataSource,
+            userProvider = userProvider,
+            passwordHasher = passwordHasher,
+            networkMonitor = networkMonitor,
+            dispatcher = Dispatchers.Unconfined
+        )
+
+        repo.allRooms.test {
+            val first = awaitItem()
+            val result = if (first.syncState.status == SyncStatus.InitialLoading) awaitItem() else first
+            val status = result.syncState.status
+            assertTrue(status is SyncStatus.Error)
+            assertEquals(RoomsException.UnauthorizedRoomActionException, (status as SyncStatus.Error).exception)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `refreshRooms queries server and maps connection failure`() = runTest {
+        coEvery { remoteDataSource.fetchRoomsFromServer() } returns emptyList()
+        assertEquals(BaseResult.Success(Unit), repository.refreshRooms())
+
+        coEvery { remoteDataSource.fetchRoomsFromServer() } throws FirebaseFirestoreException(
+            "offline",
+            FirebaseFirestoreException.Code.UNAVAILABLE
+        )
+        val errorResult = repository.refreshRooms()
+        assertTrue(errorResult is BaseResult.Error)
+        assertTrue((errorResult as BaseResult.Error).exception is CommonException.ConnectionException)
     }
 
     @Test

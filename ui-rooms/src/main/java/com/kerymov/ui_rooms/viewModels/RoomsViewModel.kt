@@ -2,14 +2,21 @@ package com.kerymov.ui_rooms.viewModels
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.kerymov.domain_core.exceptions.AppException
 import com.kerymov.domain_core.exceptions.CommonException
+import com.kerymov.domain_core.sync.SyncStatus
+import com.kerymov.domain_core.sync.SyncedData
 import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_core.utils.coroutines.IoDispatcher
 import com.kerymov.domain_rooms.exceptions.RoomsException
+import com.kerymov.domain_rooms.models.Room
 import com.kerymov.domain_rooms.useCases.CreateRoomUseCase
 import com.kerymov.domain_rooms.useCases.DeleteRoomUseCase
 import com.kerymov.domain_rooms.useCases.GetRoomsUseCase
 import com.kerymov.domain_rooms.useCases.LoginRoomUseCase
+import com.kerymov.domain_rooms.useCases.RefreshRoomsUseCase
+import com.kerymov.ui_core.models.SyncStatusUi
+import com.kerymov.ui_core.models.mappers.toUiModel
 import com.kerymov.ui_rooms.mappers.mapToDomainModel
 import com.kerymov.ui_rooms.mappers.mapToUiModel
 import com.kerymov.ui_rooms.models.RoomDetailsUi
@@ -46,12 +53,15 @@ data class RoomsUiState(
     val currentRoomDetails: RoomDetailsUi? = null,
     val isCreateRoomBottomSheetOpen: Boolean = false,
     val loadingState: LoadingState = LoadingState.NONE,
+    val syncStatusUi: SyncStatusUi = SyncStatusUi.Hidden,
+    val isEmptyOfflineCache: Boolean = false,
     val error: Error? = null
 )
 
 @HiltViewModel
 class RoomsViewModel @Inject constructor(
     private val getRoomsUseCase: GetRoomsUseCase,
+    private val refreshRoomsUseCase: RefreshRoomsUseCase,
     private val createRoomUseCase: CreateRoomUseCase,
     private val loginRoomUseCase: LoginRoomUseCase,
     private val deleteRoomUseCase: DeleteRoomUseCase,
@@ -62,6 +72,7 @@ class RoomsViewModel @Inject constructor(
     val uiState: StateFlow<RoomsUiState> = _uiState.asStateFlow()
 
     private var observeRoomsJob: Job? = null
+    private var refreshJob: Job? = null
 
     init {
         getRooms()
@@ -75,12 +86,12 @@ class RoomsViewModel @Inject constructor(
     fun stopObservingRooms() {
         observeRoomsJob?.cancel()
         observeRoomsJob = null
+        refreshJob?.cancel()
+        refreshJob = null
         _uiState.update { state ->
-            if (state.loadingState == LoadingState.REFRESHING) {
-                state.copy(loadingState = LoadingState.NONE)
-            } else {
-                state
-            }
+            state.copy(
+                loadingState = if (state.loadingState == LoadingState.REFRESHING) LoadingState.NONE else state.loadingState
+            )
         }
     }
 
@@ -93,58 +104,209 @@ class RoomsViewModel @Inject constructor(
                     state.roomsStatus is RoomsStatus.Success -> LoadingState.NONE
                     else -> LoadingState.LOADING
                 }
-                state.copy(loadingState = nextLoadingState)
+                state.copy(
+                    loadingState = nextLoadingState,
+                    isEmptyOfflineCache = false
+                )
             }
 
             getRoomsUseCase.invoke()
                 .catch { e ->
                     _uiState.update { state ->
-                        state.copy(
-                            roomsStatus = RoomsStatus.Failure(
-                                error = Error(
-                                    code = null,
-                                    message = e.message ?: "Unknown error has occurred"
-                                )
-                            ),
-                            loadingState = LoadingState.NONE
+                        val fallbackError = Error(
+                            code = null,
+                            message = e.message ?: "Unknown error has occurred"
                         )
-                    }
-                }
-                .collect { result ->
-                    _uiState.update { state ->
-                        when (result) {
-                            is BaseResult.Success -> state.copy(
-                                roomsStatus = RoomsStatus.Success(
-                                    rooms = result.data.map { it.mapToUiModel() }
-                                ),
-                                error = null,
+                        if (state.roomsStatus is RoomsStatus.Success) {
+                            state.copy(
+                                error = fallbackError,
                                 loadingState = LoadingState.NONE
                             )
-
-                            is BaseResult.Error -> {
-                                val error = when (val exception = result.exception) {
-                                    is CommonException.ConnectionException -> {
-                                        Error(code = null, message = "No internet connection")
-                                    }
-                                    is CommonException.BackendException -> {
-                                        Error(code = null, message = exception.message ?: "Backend error")
-                                    }
-                                    is RoomsException.UnauthorizedRoomActionException -> {
-                                        Error(code = null, message = "You don't have permission to access rooms")
-                                    }
-                                    else -> {
-                                        Error(code = null, message = "Unknown error has occurred")
-                                    }
-                                }
-
-                                state.copy(
-                                    roomsStatus = RoomsStatus.Failure(error = error),
-                                    loadingState = LoadingState.NONE
-                                )
-                            }
+                        } else {
+                            state.copy(
+                                roomsStatus = RoomsStatus.Failure(error = fallbackError),
+                                syncStatusUi = SyncStatusUi.Hidden,
+                                isEmptyOfflineCache = false,
+                                loadingState = LoadingState.NONE
+                            )
                         }
                     }
                 }
+                .collect { syncedData ->
+                    applySyncedRooms(syncedData)
+                }
+        }
+    }
+
+    fun refreshRooms() {
+        val currentState = _uiState.value
+        if (observeRoomsJob?.isActive != true || currentState.roomsStatus is RoomsStatus.Failure) {
+            getRooms(isRefreshing = true)
+            return
+        }
+
+        if (refreshJob?.isActive == true) return
+        refreshJob = viewModelScope.launch(ioDispatcher) {
+            _uiState.update { state ->
+                state.copy(
+                    loadingState = LoadingState.REFRESHING,
+                    error = null
+                )
+            }
+
+            val result = refreshRoomsUseCase()
+            _uiState.update { state ->
+                val nextLoading = if (state.loadingState == LoadingState.REFRESHING) {
+                    LoadingState.NONE
+                } else {
+                    state.loadingState
+                }
+                when (result) {
+                    is BaseResult.Success -> state.copy(
+                        loadingState = nextLoading,
+                        error = null
+                    )
+
+                    is BaseResult.Error -> {
+                        val shouldShowBottomError = result.exception !is CommonException.ConnectionException
+                        state.copy(
+                            loadingState = nextLoading,
+                            error = if (shouldShowBottomError) {
+                                Error(code = null, message = mapRoomsSyncExceptionMessage(result.exception))
+                            } else {
+                                state.error
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applySyncedRooms(syncedData: SyncedData<List<Room>>) {
+        val mappedRooms = syncedData.data?.map { it.mapToUiModel() }
+        val nextSyncStatusUi = syncedData.syncState.toUiModel()
+        val isManualRefreshInFlight = refreshJob?.isActive == true
+
+        _uiState.update { state ->
+            fun settledLoadingState(defaultState: LoadingState): LoadingState {
+                return if (isManualRefreshInFlight) LoadingState.REFRESHING else defaultState
+            }
+
+            when (val status = syncedData.syncState.status) {
+                SyncStatus.InitialLoading -> {
+                    val hasExistingSuccess = state.roomsStatus is RoomsStatus.Success
+                    val nextLoading = when {
+                        isManualRefreshInFlight || state.loadingState == LoadingState.REFRESHING ->
+                            LoadingState.REFRESHING
+                        hasExistingSuccess -> LoadingState.NONE
+                        else -> LoadingState.LOADING
+                    }
+                    state.copy(
+                        loadingState = nextLoading,
+                        isEmptyOfflineCache = false,
+                        syncStatusUi = nextSyncStatusUi
+                    )
+                }
+
+                SyncStatus.Syncing -> {
+                    when {
+                        !mappedRooms.isNullOrEmpty() -> state.copy(
+                            roomsStatus = RoomsStatus.Success(rooms = mappedRooms),
+                            loadingState = settledLoadingState(LoadingState.NONE),
+                            isEmptyOfflineCache = false,
+                            syncStatusUi = nextSyncStatusUi,
+                            error = null
+                        )
+
+                        syncedData.isFromCache -> {
+                            // Empty local cache while awaiting server confirmation: show Updating… in TopBar,
+                            // never falsely show "No rooms, create a new one".
+                            val nextLoading = when {
+                                isManualRefreshInFlight || state.loadingState == LoadingState.REFRESHING ->
+                                    LoadingState.REFRESHING
+                                state.roomsStatus is RoomsStatus.Success -> LoadingState.NONE
+                                else -> LoadingState.LOADING
+                            }
+                            state.copy(
+                                roomsStatus = if (state.roomsStatus is RoomsStatus.Success) {
+                                    state.roomsStatus
+                                } else {
+                                    RoomsStatus.None
+                                },
+                                loadingState = nextLoading,
+                                isEmptyOfflineCache = false,
+                                syncStatusUi = nextSyncStatusUi
+                            )
+                        }
+
+                        else -> state.copy(
+                            roomsStatus = RoomsStatus.Success(rooms = mappedRooms.orEmpty()),
+                            loadingState = settledLoadingState(LoadingState.NONE),
+                            isEmptyOfflineCache = false,
+                            syncStatusUi = nextSyncStatusUi,
+                            error = null
+                        )
+                    }
+                }
+
+                SyncStatus.Synced -> {
+                    state.copy(
+                        roomsStatus = RoomsStatus.Success(rooms = mappedRooms.orEmpty()),
+                        loadingState = settledLoadingState(LoadingState.NONE),
+                        isEmptyOfflineCache = false,
+                        syncStatusUi = nextSyncStatusUi,
+                        error = null
+                    )
+                }
+
+                is SyncStatus.Offline -> {
+                    if (status.hasCachedData && !mappedRooms.isNullOrEmpty()) {
+                        state.copy(
+                            roomsStatus = RoomsStatus.Success(rooms = mappedRooms),
+                            loadingState = settledLoadingState(LoadingState.NONE),
+                            isEmptyOfflineCache = false,
+                            syncStatusUi = nextSyncStatusUi
+                        )
+                    } else {
+                        state.copy(
+                            roomsStatus = RoomsStatus.None,
+                            loadingState = settledLoadingState(LoadingState.NONE),
+                            isEmptyOfflineCache = true,
+                            syncStatusUi = nextSyncStatusUi
+                        )
+                    }
+                }
+
+                is SyncStatus.Error -> {
+                    val errorMessage = mapRoomsSyncExceptionMessage(status.exception)
+                    if (status.hasCachedData && !mappedRooms.isNullOrEmpty()) {
+                        state.copy(
+                            roomsStatus = RoomsStatus.Success(rooms = mappedRooms),
+                            loadingState = settledLoadingState(LoadingState.NONE),
+                            isEmptyOfflineCache = false,
+                            syncStatusUi = nextSyncStatusUi,
+                            error = Error(code = null, message = errorMessage)
+                        )
+                    } else {
+                        state.copy(
+                            roomsStatus = RoomsStatus.Failure(error = Error(code = null, message = errorMessage)),
+                            loadingState = settledLoadingState(LoadingState.NONE),
+                            isEmptyOfflineCache = false,
+                            syncStatusUi = nextSyncStatusUi
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun mapRoomsSyncExceptionMessage(exception: AppException): String {
+        return when (exception) {
+            is CommonException.ConnectionException -> "No internet connection"
+            is CommonException.BackendException -> exception.message ?: "Backend error"
+            is RoomsException.UnauthorizedRoomActionException -> "You don't have permission to access rooms"
+            else -> "Unknown error has occurred"
         }
     }
 
