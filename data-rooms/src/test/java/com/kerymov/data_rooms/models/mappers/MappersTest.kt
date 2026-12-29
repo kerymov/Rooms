@@ -1,6 +1,7 @@
 package com.kerymov.data_rooms.models.mappers
 
 import com.google.firebase.Timestamp
+import com.kerymov.data_rooms.models.ConnectedUserPresenceDto
 import com.kerymov.data_rooms.models.RoomFirestoreDto
 import com.kerymov.data_rooms.models.RoomSettingsFirestoreDto
 import com.kerymov.domain_common_speedcubing.models.Event
@@ -75,5 +76,47 @@ class MappersTest {
         assertTrue(mapped.isOpen)
         assertTrue(mapped.enableSolveTimeLimit)
         assertEquals(25, mapped.usersLimit)
+    }
+
+    @Test
+    fun `toDomainRoom counts users within 150s heartbeat threshold as active and excludes older`() {
+        val nowMillis = 1_700_000_200_000L
+        val dto = RoomFirestoreDto(
+            id = "room-1",
+            name = "Active Check",
+            connectedUsers = mapOf(
+                "u1" to ConnectedUserPresenceDto("u1", "Alice", lastHeartbeatAt = Timestamp(Date(nowMillis - 120_000L))),
+                "u2" to ConnectedUserPresenceDto("u2", "StaleBob", lastHeartbeatAt = Timestamp(Date(nowMillis - 155_000L)))
+            ),
+            connectedUsersCount = 2
+        )
+
+        val room = dto.toDomainRoom(nowMillis = nowMillis)
+
+        assertEquals(1, room.connectedUsersCount)
+    }
+
+    @Test
+    fun `toDomainRoom and toDomainRoomDetails filter out blank-UID, blank-username ghosts, and stale users`() {
+        val nowMillis = 1_700_000_200_000L
+        val dto = RoomFirestoreDto(
+            id = "room-1",
+            name = "Ghost Filter",
+            administratorUid = "u1",
+            administratorName = "Alice",
+            connectedUsers = mapOf(
+                "u1" to ConnectedUserPresenceDto("u1", "Alice", Timestamp(Date(nowMillis - 20_000L)), Timestamp(Date(nowMillis - 5_000L))),
+                "" to ConnectedUserPresenceDto("", "BlankKeyUser", Timestamp(Date(nowMillis - 15_000L)), Timestamp(Date(nowMillis - 5_000L))),
+                "u-ghost" to ConnectedUserPresenceDto("u-ghost", "   ", Timestamp(Date(nowMillis - 10_000L)), Timestamp(Date(nowMillis - 5_000L))),
+                "u-stale" to ConnectedUserPresenceDto("u-stale", "StaleBob", Timestamp(Date(nowMillis - 300_000L)), Timestamp(Date(nowMillis - 160_000L)))
+            ),
+            connectedUsersCount = 4
+        )
+
+        val room = dto.toDomainRoom(nowMillis = nowMillis)
+        val details = dto.toDomainRoomDetails(nowMillis = nowMillis)
+
+        assertEquals(1, room.connectedUsersCount)
+        assertEquals(listOf("Alice"), details.connectedUserNames)
     }
 }

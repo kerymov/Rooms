@@ -1,11 +1,13 @@
 package com.kerymov.domain_room.useCases
 
+import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_room.repository.RoomRepository
 import javax.inject.Inject
 
 class LeaveRoomUseCase @Inject constructor(
-    private val repository: RoomRepository
+    private val roomRepository: RoomRepository
 ) {
-
-    fun invoke(roomName: String) = repository.leaveRoom(roomName)
+    suspend operator fun invoke(roomId: String): BaseResult<Unit> {
+        return roomRepository.leaveRoom(roomId)
+    }
 }

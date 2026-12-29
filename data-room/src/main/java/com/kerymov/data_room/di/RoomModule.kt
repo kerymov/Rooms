@@ -1,17 +1,19 @@
 package com.kerymov.data_room.di
 
-import com.kerymov.data_core.mappers.NetworkResultMapper
+import com.google.firebase.firestore.FirebaseFirestore
+import com.kerymov.data_common_speedcubing.scrambler.TNoodleScrambleGenerator
 import com.kerymov.data_room.dataSources.RemoteRoomDataSource
 import com.kerymov.data_room.repository.RoomRepositoryImpl
-import com.kerymov.data_room.services.RoomService
-import com.kerymov.data_room.services.ScrambleApi
-import com.kerymov.domain_core.auth.AuthTokenProvider
+import com.kerymov.domain_common_speedcubing.utils.ScrambleGenerator
+import com.kerymov.domain_core.user.UserProvider
+import com.kerymov.domain_core.utils.coroutines.DefaultDispatcher
+import com.kerymov.domain_core.utils.coroutines.IoDispatcher
 import com.kerymov.domain_room.repository.RoomRepository
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
-import retrofit2.Retrofit
+import kotlinx.coroutines.CoroutineDispatcher
 import javax.inject.Singleton
 
 @Module
@@ -20,30 +22,33 @@ object RoomModule {
 
     @Provides
     @Singleton
+    fun provideScrambleGenerator(
+        @DefaultDispatcher defaultDispatcher: CoroutineDispatcher
+    ): ScrambleGenerator {
+        return TNoodleScrambleGenerator(defaultDispatcher)
+    }
+
+    @Provides
+    @Singleton
+    fun provideRemoteRoomDataSource(
+        firestore: FirebaseFirestore
+    ): RemoteRoomDataSource {
+        return RemoteRoomDataSource(firestore)
+    }
+
+    @Provides
+    @Singleton
     fun provideRoomRepository(
-        remoteRoomsDataSource: RemoteRoomDataSource,
-        networkResultMapper: NetworkResultMapper
+        remoteRoomDataSource: RemoteRoomDataSource,
+        scrambleGenerator: ScrambleGenerator,
+        userProvider: UserProvider,
+        @IoDispatcher ioDispatcher: CoroutineDispatcher
     ): RoomRepository {
         return RoomRepositoryImpl(
-            remoteDataSource = remoteRoomsDataSource,
-            networkResultMapper = networkResultMapper
+            remoteDataSource = remoteRoomDataSource,
+            scrambleGenerator = scrambleGenerator,
+            userProvider = userProvider,
+            ioDispatcher = ioDispatcher
         )
-    }
-
-    @Provides
-    @Singleton
-    fun provideRemoteRoomsDataSource(roomsService: RoomService, scrambleApi: ScrambleApi): RemoteRoomDataSource {
-        return RemoteRoomDataSource(service = roomsService, scrambleApi = scrambleApi)
-    }
-
-    @Provides
-    fun provideRoomService(authTokenProvider: AuthTokenProvider): RoomService {
-        return RoomService(authTokenProvider)
-    }
-
-    @Provides
-    @Singleton
-    fun provideScrambleApi(retrofit: Retrofit): ScrambleApi {
-        return retrofit.create(ScrambleApi::class.java)
     }
 }

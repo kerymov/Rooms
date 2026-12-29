@@ -67,13 +67,33 @@ class RoomsViewModel @Inject constructor(
         getRooms()
     }
 
+    fun startObservingRooms() {
+        if (observeRoomsJob?.isActive == true) return
+        getRooms(isRefreshing = false)
+    }
+
+    fun stopObservingRooms() {
+        observeRoomsJob?.cancel()
+        observeRoomsJob = null
+        _uiState.update { state ->
+            if (state.loadingState == LoadingState.REFRESHING) {
+                state.copy(loadingState = LoadingState.NONE)
+            } else {
+                state
+            }
+        }
+    }
+
     fun getRooms(isRefreshing: Boolean = false) {
         observeRoomsJob?.cancel()
         observeRoomsJob = viewModelScope.launch(ioDispatcher) {
             _uiState.update { state ->
-                state.copy(
-                    loadingState = if (isRefreshing) LoadingState.REFRESHING else LoadingState.LOADING
-                )
+                val nextLoadingState = when {
+                    isRefreshing -> LoadingState.REFRESHING
+                    state.roomsStatus is RoomsStatus.Success -> LoadingState.NONE
+                    else -> LoadingState.LOADING
+                }
+                state.copy(loadingState = nextLoadingState)
             }
 
             getRoomsUseCase.invoke()

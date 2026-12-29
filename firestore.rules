@@ -1,0 +1,132 @@
+rules_version = '2';
+service cloud.firestore {
+    match /databases/{database}/documents {
+        function isSignedIn() {
+            return request.auth != null;
+        }
+
+        function isRoomAdmin(roomData) {
+            return isSignedIn() && roomData.administratorUid == request.auth.uid;
+        }
+
+        function isAdminAbsentOrStale(roomData) {
+            let users = roomData.get('connectedUsers', {});
+            return users.size() == 0
+                || !(roomData.administratorUid in users)
+                || users[roomData.administratorUid].get('username', '') == ''
+                || (users[roomData.administratorUid].get('lastHeartbeatAt', null) != null
+                    && users[roomData.administratorUid].get('lastHeartbeatAt', null) < request.time - duration.value(150, 's'));
+        }
+
+        function onlyMutatesOwnKey(newMap, oldMap) {
+            return newMap.diff(oldMap).affectedKeys().hasOnly([request.auth.uid]);
+        }
+
+        match /userSessions/{uid} {
+            allow read, write: if isSignedIn() && request.auth.uid == uid;
+        }
+
+        match /roomNames/{nameHash} {
+            allow read: if isSignedIn();
+            allow create: if isSignedIn()
+                && request.resource.data.administratorUid == request.auth.uid;
+            allow delete: if isSignedIn() && (
+                resource.data.administratorUid == request.auth.uid
+                || (resource.data.get('roomId', null) != null
+                    && get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.administratorUid == request.auth.uid)
+            );
+        }
+
+        match /rooms/{roomId} {
+            allow read: if isSignedIn();
+            allow create: if isSignedIn()
+                && request.resource.data.administratorUid == request.auth.uid
+                && request.resource.data.name is string
+                && request.resource.data.name.size() > 0;
+            allow delete: if isRoomAdmin(resource.data);
+
+            allow update: if isSignedIn() && (
+                // 1. Room admin: allowed to advance rounds, transfer admin, kick/prune users, update presence
+                (isRoomAdmin(resource.data)
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                        'connectedUsers', 'connectedUserNames', 'connectedUsersCount',
+                        'participantNames', 'kickedAt', 'administratorUid', 'administratorName',
+                        'currentSolveNumber'
+                    ]))
+                // 2. Non-admin heartbeat only: touches ONLY existing connectedUsers.<uid> (never creates partial ghost entry)
+                || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['connectedUsers'])
+                    && request.auth.uid in resource.data.get('connectedUsers', {})
+                    && onlyMutatesOwnKey(
+                        request.resource.data.get('connectedUsers', {}),
+                        resource.data.get('connectedUsers', {})
+                    )
+                    && request.resource.data.connectedUsers[request.auth.uid].get('uid', '') == request.auth.uid
+                    && request.resource.data.connectedUsers[request.auth.uid].get('username', '') is string
+                    && request.resource.data.connectedUsers[request.auth.uid].get('username', '').size() > 0)
+                // 3. Non-admin join / leave: touches ONLY own presence & synced counts/names (never admin/round fields)
+                || (request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                        'connectedUsers', 'connectedUserNames', 'connectedUsersCount', 'participantNames', 'kickedAt'
+                    ])
+                    && onlyMutatesOwnKey(
+                        request.resource.data.get('connectedUsers', {}),
+                        resource.data.get('connectedUsers', {})
+                    )
+                    && (!('participantNames' in request.resource.data.diff(resource.data).affectedKeys())
+                        || onlyMutatesOwnKey(
+                            request.resource.data.get('participantNames', {}),
+                            resource.data.get('participantNames', {})
+                        ))
+                    && (!('kickedAt' in request.resource.data.diff(resource.data).affectedKeys())
+                        || onlyMutatesOwnKey(
+                            request.resource.data.get('kickedAt', {}),
+                            resource.data.get('kickedAt', {})
+                        ))
+                    && request.resource.data.connectedUsersCount == request.resource.data.get('connectedUsers', {}).size()
+                    && (request.resource.data.connectedUsersCount <= resource.data.settings.usersLimit
+                        || request.resource.data.connectedUsersCount < resource.data.connectedUsersCount))
+                // 4. Fallback takeover / stale-admin pruning ONLY when room is empty or admin heartbeat is stale (>150s)
+                || (isAdminAbsentOrStale(resource.data)
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                        'connectedUsers', 'connectedUserNames', 'connectedUsersCount',
+                        'participantNames', 'kickedAt', 'administratorUid', 'administratorName'
+                    ])
+                    && (request.auth.uid in request.resource.data.get('connectedUsers', {})
+                        || request.auth.uid in resource.data.get('connectedUsers', {}))
+                    && request.resource.data.connectedUsersCount == request.resource.data.get('connectedUsers', {}).size()
+                    && (request.resource.data.connectedUsersCount == 0
+                        || request.resource.data.administratorUid in request.resource.data.get('connectedUsers', {}))
+                    && (!('kickedAt' in request.resource.data.diff(resource.data).affectedKeys())
+                        || onlyMutatesOwnKey(
+                            request.resource.data.get('kickedAt', {}),
+                            resource.data.get('kickedAt', {})
+                        )))
+            );
+
+            match /solves/{solveNumber} {
+                allow read: if isSignedIn();
+                // Only room admin can create new solve rounds
+                allow create, delete: if isRoomAdmin(get(/databases/$(database)/documents/rooms/$(roomId)).data);
+                // Participants can ONLY update their own key in acknowledgedBy and/or results
+                allow update: if isSignedIn()
+                    && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.get('connectedUsers', {})
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['acknowledgedBy', 'results'])
+                    && (!('acknowledgedBy' in request.resource.data.diff(resource.data).affectedKeys())
+                        || (onlyMutatesOwnKey(
+                                request.resource.data.get('acknowledgedBy', {}),
+                                resource.data.get('acknowledgedBy', {})
+                            )
+                            && request.resource.data.acknowledgedBy[request.auth.uid] == true))
+                    && (!('results' in request.resource.data.diff(resource.data).affectedKeys())
+                        || (!(request.auth.uid in resource.data.get('results', {}))
+                            && onlyMutatesOwnKey(
+                                request.resource.data.get('results', {}),
+                                resource.data.get('results', {})
+                            )
+                            && request.resource.data.results[request.auth.uid].userUid == request.auth.uid
+                            && request.resource.data.results[request.auth.uid].timeInMilliseconds is int
+                            && request.resource.data.results[request.auth.uid].timeInMilliseconds >= 0
+                            && request.resource.data.results[request.auth.uid].penalty in ['NO_PENALTY', 'PLUS_TWO', 'DNF']));
+            }
+        }
+    }
+}

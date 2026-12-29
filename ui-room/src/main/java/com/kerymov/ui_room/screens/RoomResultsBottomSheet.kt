@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,13 +23,16 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.contentColorFor
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,8 +61,11 @@ import kotlin.random.Random
 fun RoomResultsBottomSheet(
     sheetState: SheetState,
     onDismissRequest: () -> Unit,
-    users: List<String>,
+    participants: List<Pair<String, String>>,
     solves: List<SolveUi>,
+    hasMoreHistory: Boolean = false,
+    isLoadingHistory: Boolean = false,
+    onLoadOlderSolves: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) = ModalBottomSheet(
     sheetState = sheetState,
@@ -67,23 +75,39 @@ fun RoomResultsBottomSheet(
     modifier = modifier.statusBarsPadding()
 ) {
     Content(
-        users = users,
+        participants = participants,
         solves = solves,
+        hasMoreHistory = hasMoreHistory,
+        isLoadingHistory = isLoadingHistory,
+        onLoadOlderSolves = onLoadOlderSolves,
         modifier = Modifier.fillMaxSize()
     )
 }
 
 @Composable
 private fun Content(
-    users: List<String>,
+    participants: List<Pair<String, String>>,
     solves: List<SolveUi>,
+    hasMoreHistory: Boolean = false,
+    isLoadingHistory: Boolean = false,
+    onLoadOlderSolves: () -> Unit = {},
     modifier: Modifier = Modifier
-) = LazyTable(usernames = users, solves = solves, modifier = modifier)
+) = LazyTable(
+    participants = participants,
+    solves = solves,
+    hasMoreHistory = hasMoreHistory,
+    isLoadingHistory = isLoadingHistory,
+    onLoadOlderSolves = onLoadOlderSolves,
+    modifier = modifier
+)
 
 @Composable
 fun LazyTable(
-    usernames: List<String>,
+    participants: List<Pair<String, String>>,
     solves: List<SolveUi>,
+    hasMoreHistory: Boolean = false,
+    isLoadingHistory: Boolean = false,
+    onLoadOlderSolves: () -> Unit = {},
     modifier: Modifier = Modifier
 ) = Column(modifier = modifier) {
     val leadingColumnModifier = Modifier
@@ -93,10 +117,45 @@ fun LazyTable(
         .padding(horizontal = 4.dp)
         .width(96.dp)
 
-    val tableData = solves.reversed().map { solve ->
-        usernames.map { username ->
-            solve.results.find { it.userName == username }
+    val (reversedSolves, tableData, resultsByParticipant) = remember(solves, participants) {
+        val ascendingSolves = solves.sortedBy { it.solveNumber }
+        val descendingSolves = ascendingSolves.asReversed()
+        val computedTableData = descendingSolves.map { solve ->
+            val byUid = HashMap<String, ResultUi>(solve.results.size)
+            val byName = HashMap<String, ResultUi>(solve.results.size)
+            val legacyByName = HashMap<String, ResultUi>()
+            solve.results.forEach { result ->
+                if (result.userUid.isNotBlank()) {
+                    byUid[result.userUid] = result
+                } else if (result.userName.isNotBlank()) {
+                    legacyByName[result.userName] = result
+                }
+                if (result.userName.isNotBlank()) {
+                    byName[result.userName] = result
+                }
+            }
+            participants.map { (uid, username) ->
+                if (uid.isNotBlank()) {
+                    byUid[uid] ?: legacyByName[username]
+                } else {
+                    byName[username]
+                }
+            }
         }
+        val groupedResults = HashMap<String, List<ResultUi>>(participants.size)
+        participants.forEach { (uid, username) ->
+            val key = uid.ifBlank { username }
+            groupedResults[key] = ascendingSolves.flatMap { solve ->
+                solve.results.filter { result ->
+                    if (uid.isNotBlank() && result.userUid.isNotBlank()) {
+                        result.userUid == uid
+                    } else {
+                        result.userName == username
+                    }
+                }
+            }
+        }
+        Triple(descendingSolves, computedTableData, groupedResults)
     }
 
     val horizontalScrollState = rememberScrollState()
@@ -105,13 +164,15 @@ fun LazyTable(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
         contentPadding = PaddingValues(vertical = 8.dp, horizontal = 12.dp),
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = Modifier.fillMaxWidth()
     ) {
-        items(usernames) { username ->
-            UserStatistics(username, solves.flatMap { solve ->
-                solve.results.filter { it.userName == username }
-            })
+        items(
+            items = participants,
+            key = { (uid, username) -> uid.ifBlank { username } }
+        ) { (uid, username) ->
+            val key = uid.ifBlank { username }
+            val userResults = resultsByParticipant[key].orEmpty()
+            UserStatistics(username = username, results = userResults)
         }
     }
 
@@ -130,7 +191,7 @@ fun LazyTable(
             modifier = leadingColumnModifier
         )
 
-        usernames.forEach { username ->
+        participants.forEach { (_, username) ->
             TableCellItem(
                 text = username,
                 color = MaterialTheme.colorScheme.onPrimary,
@@ -148,7 +209,10 @@ fun LazyTable(
             .weight(1f)
             .horizontalScroll(horizontalScrollState)
     ) {
-        itemsIndexed(solves.reversed()) { index, solve ->
+        itemsIndexed(
+            items = reversedSolves,
+            key = { _, solve -> solve.solveNumber }
+        ) { index, solve ->
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillParentMaxWidth()
@@ -172,6 +236,28 @@ fun LazyTable(
                         text = result,
                         modifier = defaultColumnModifier
                     )
+                }
+            }
+        }
+
+        if (hasMoreHistory) {
+            item(key = "load_older_solves") {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillParentMaxWidth()
+                        .padding(vertical = 8.dp)
+                ) {
+                    if (isLoadingHistory) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    } else {
+                        TextButton(onClick = onLoadOlderSolves) {
+                            Text(text = "Load older solves")
+                        }
+                    }
                 }
             }
         }
@@ -224,11 +310,12 @@ private fun UserStatistics(
             .padding(8.dp)
             .fillMaxWidth()
     ) {
-        val resultsInfo = results.map {
-            ResultInfo(time = it.time, isDnf = it.penalty == PenaltyUi.DNF)
+        val statistic = remember(results) {
+            val resultsInfo = results.map {
+                ResultInfo(time = it.time, isDnf = it.penalty == PenaltyUi.DNF)
+            }
+            StatisticManager.getStatistic(resultsInfo)
         }
-
-        val statistic = StatisticManager.getStatistic(resultsInfo)
         val defaultRowModifier = Modifier.weight(1f)
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -285,46 +372,32 @@ private fun UserStatistics(
 
 @Preview(showBackground = true)
 @Composable
-private fun RoomCreatingSheetContentPreview() {
-    val users = listOf("User1", "User2", "User3", "Username", "Long Username")
-    val solves = List(50) { index ->
+private fun RoomResultsSheetContentPreview() {
+    val participants = listOf(
+        "uid1" to "User1",
+        "uid2" to "User2",
+        "uid3" to "User3",
+        "uid4" to "Username",
+        "uid5" to "Long Username"
+    )
+    val solves = List(20) { index ->
         SolveUi(
             solveNumber = index + 1,
             scramble = ScrambleUi("", null),
             results = listOf(
-                ResultUi(
-                    "User1",
-                    Random.nextLong(0, 15000),
-                    PenaltyUi.NO_PENALTY
-                ),
-                ResultUi(
-                    "User2",
-                    Random.nextLong(15000, 60000),
-                    PenaltyUi.NO_PENALTY
-                ),
-                ResultUi(
-                    "User3",
-                    Random.nextLong(15000, 100000),
-                    PenaltyUi.PLUS_TWO
-                ),
-                ResultUi(
-                    "Username",
-                    Random.nextLong(0, 100000),
-                    PenaltyUi.DNF
-                ),
-                ResultUi(
-                    "Long Username",
-                    Random.nextLong(70000, 100000),
-                    PenaltyUi.NO_PENALTY
-                )
+                ResultUi("uid1", "User1", Random.nextLong(0, 15000), PenaltyUi.NO_PENALTY),
+                ResultUi("uid2", "User2", Random.nextLong(15000, 60000), PenaltyUi.NO_PENALTY),
+                ResultUi("uid3", "User3", Random.nextLong(15000, 100000), PenaltyUi.PLUS_TWO),
+                ResultUi("uid4", "Username", Random.nextLong(0, 100000), PenaltyUi.DNF),
+                ResultUi("uid5", "Long Username", Random.nextLong(70000, 100000), PenaltyUi.NO_PENALTY)
             )
         )
     }
 
     RoomsTheme {
         Content(
-            users = users,
-            solves = solves.reversed(),
+            participants = participants,
+            solves = solves,
             modifier = Modifier.fillMaxSize()
         )
     }

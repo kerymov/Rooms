@@ -1,30 +1,47 @@
 package com.kerymov.domain_room.repository
 
-import com.kerymov.domain_common_speedcubing.models.Scramble
-import com.kerymov.domain_common_speedcubing.models.Result
+import com.kerymov.domain_common_speedcubing.models.Event
 import com.kerymov.domain_common_speedcubing.models.Solve
 import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_room.models.NewSolveResult
-import com.kerymov.domain_room.models.User
+import com.kerymov.domain_room.models.RoomSessionEvent
 import kotlinx.coroutines.flow.Flow
 
 interface RoomRepository {
 
-    fun joinRoom(roomName: String, onComplete: () -> Unit)
+    fun observeRoomSession(roomId: String): Flow<BaseResult<RoomSessionEvent>>
 
-    fun leaveRoom(roomName: String)
+    suspend fun fetchSolvesHistory(
+        roomId: String,
+        beforeSolveNumber: Int? = null,
+        limit: Int = 100
+    ): BaseResult<List<Solve>>
 
-    fun askForNewSolve(roomId: String)
+    suspend fun joinRoom(roomId: String): BaseResult<Unit>
 
-    fun sendSolveResult(result: NewSolveResult)
+    suspend fun leaveRoom(roomId: String): BaseResult<Unit>
 
-    val newUsers: Flow<User>
+    suspend fun sendHeartbeat(roomId: String): BaseResult<Unit>
 
-    val leftUsers: Flow<User>
+    suspend fun pruneStaleUsers(roomId: String): BaseResult<Unit>
 
-    val finishedSolves: Flow<Solve>
+    suspend fun submitSolveResult(result: NewSolveResult): BaseResult<Unit>
 
-    val newSolves: Flow<Result>
+    suspend fun publishNextRound(
+        roomId: String,
+        expectedCurrentSolveNumber: Int,
+        event: Event
+    ): BaseResult<Unit>
 
-    suspend fun getScramble(puzzle: Int): BaseResult<Scramble>
+    suspend fun acknowledgeScramble(roomId: String, solveNumber: Int): BaseResult<Unit>
+
+    suspend fun forceNewRound(roomId: String, event: Event): BaseResult<Unit>
+
+    suspend fun removeUser(roomId: String, targetUserUid: String): BaseResult<Unit>
+
+    suspend fun transferAdminRights(roomId: String, targetUserUid: String): BaseResult<Unit>
+
+    suspend fun prewarmNextScramble(event: Event)
+
+    suspend fun disconnectActiveRoomIfAny(): BaseResult<Unit>
 }

@@ -45,6 +45,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults.Indicator
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -56,11 +57,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.kerymov.ui_common_speedcubing.models.EventUi
 import com.kerymov.ui_core.R
 import com.kerymov.ui_core.components.CircularLoadingIndicator
@@ -101,9 +105,25 @@ fun RoomsScreen(
     val deleteRoomSheetState = rememberModalBottomSheetState()
 
     val roomsUiState by roomsViewModel.uiState.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val topAppBarScrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val pullToRefreshState = rememberPullToRefreshState()
+
+    DisposableEffect(lifecycleOwner, roomsViewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> roomsViewModel.startObservingRooms()
+                Lifecycle.Event.ON_STOP -> roomsViewModel.stopObservingRooms()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            roomsViewModel.stopObservingRooms()
+        }
+    }
 
     LaunchedEffect(key1 = roomsUiState.currentRoomDetails) {
         val roomDetailsJson = roomsViewModel.encodeRoomDetailsToString()

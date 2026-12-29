@@ -12,18 +12,30 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.kerymov.rooms.presentation.splash.LocalSplashState
-import com.kerymov.rooms.presentation.splash.SplashUiState
-import com.kerymov.rooms.presentation.splash.SplashViewModel
+import com.kerymov.domain_core.utils.coroutines.ApplicationScope
+import com.kerymov.domain_room.useCases.DisconnectActiveRoomUseCase
 import com.kerymov.rooms.presentation.navigation.Auth
 import com.kerymov.rooms.presentation.navigation.Main
 import com.kerymov.rooms.presentation.navigation.RootNavContainer
 import com.kerymov.rooms.presentation.navigation.RootViewModel
+import com.kerymov.rooms.presentation.splash.LocalSplashState
+import com.kerymov.rooms.presentation.splash.SplashUiState
+import com.kerymov.rooms.presentation.splash.SplashViewModel
 import com.kerymov.ui_core.theme.RoomsTheme
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import javax.inject.Inject
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
+
+    @Inject
+    lateinit var disconnectActiveRoomUseCase: DisconnectActiveRoomUseCase
+
+    @Inject
+    @ApplicationScope
+    lateinit var applicationScope: CoroutineScope
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -46,6 +58,15 @@ class MainActivity : ComponentActivity() {
                 ) {
                     ApplicationManager()
                 }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (!isChangingConfigurations) {
+            applicationScope.launch {
+                runCatching { disconnectActiveRoomUseCase() }
             }
         }
     }
