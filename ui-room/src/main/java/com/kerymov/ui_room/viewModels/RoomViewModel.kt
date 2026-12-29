@@ -20,6 +20,7 @@ import com.kerymov.domain_room.models.RoomDisconnectReason
 import com.kerymov.domain_room.models.RoomSession
 import com.kerymov.domain_room.models.RoomSessionEvent
 import com.kerymov.domain_room.useCases.AcknowledgeScrambleUseCase
+import com.kerymov.domain_room.useCases.DeleteRoomUseCase
 import com.kerymov.domain_room.useCases.FetchSolvesHistoryUseCase
 import com.kerymov.domain_room.useCases.ForceNewRoundUseCase
 import com.kerymov.domain_room.useCases.JoinRoomUseCase
@@ -169,6 +170,8 @@ data class RoomUiState(
     val isResultsSheetOpen: Boolean = false,
     val isManagementSheetOpen: Boolean = false,
     val isForcingNewRound: Boolean = false,
+    val isDeletingRoom: Boolean = false,
+    val isRoomDeleted: Boolean = false,
     val isSubmittingResult: Boolean = false,
     val isReconnecting: Boolean = false,
     val syncStatusUi: SyncStatusUi = SyncStatusUi.Hidden,
@@ -208,6 +211,7 @@ class RoomViewModel @AssistedInject constructor(
     private val forceNewRoundUseCase: ForceNewRoundUseCase,
     private val removeUserUseCase: RemoveUserUseCase,
     private val transferAdminRightsUseCase: TransferAdminRightsUseCase,
+    private val deleteRoomUseCase: DeleteRoomUseCase,
     private val prewarmScrambleUseCase: PrewarmScrambleUseCase,
     private val networkMonitor: NetworkMonitor,
     @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
@@ -225,6 +229,8 @@ class RoomViewModel @AssistedInject constructor(
     private val isInBackground = AtomicBoolean(false)
     private val isInitialHistoryLoaded = AtomicBoolean(false)
     private val isLoadingInitialHistory = AtomicBoolean(false)
+    private val isDeletingRoomFlag = AtomicBoolean(false)
+    private val pendingRoomDeletedWhileDeleting = AtomicBoolean(false)
     private val solvesByNumber = LinkedHashMap<Int, SolveUi>()
     private val acknowledgedSolveNumbers = ConcurrentHashMap.newKeySet<Int>()
 
@@ -724,6 +730,10 @@ class RoomViewModel @AssistedInject constructor(
 
     private fun handleDisconnected(reason: RoomDisconnectReason) {
         if (hasExitedRoom.get()) return
+        if (reason == RoomDisconnectReason.ROOM_DELETED && isDeletingRoomFlag.get()) {
+            pendingRoomDeletedWhileDeleting.set(true)
+            return
+        }
 
         val wasConnected = isConnectedToRoom.compareAndSet(true, false)
         hasInitiatedJoin.set(false)
@@ -734,6 +744,7 @@ class RoomViewModel @AssistedInject constructor(
             state.copy(
                 disconnectReason = reason,
                 isReconnecting = false,
+                isDeletingRoom = false,
                 syncStatusUi = SyncStatusUi.Hidden,
                 isManagementSheetOpen = false,
                 isResultsSheetOpen = false,
@@ -972,7 +983,7 @@ class RoomViewModel @AssistedInject constructor(
 
     fun forceNewRound() {
         val state = _uiState.value
-        if (!state.isCurrentUserAdmin || state.isForcingNewRound) return
+        if (!state.isCurrentUserAdmin || state.isForcingNewRound || state.isDeletingRoom) return
 
         val event = latestSession?.event ?: roomDetails.settings.event.mapToDomainModel()
         _uiState.update { it.copy(isForcingNewRound = true) }
@@ -1002,7 +1013,8 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     fun removeUser(targetUid: String) {
-        if (!_uiState.value.isCurrentUserAdmin) return
+        val state = _uiState.value
+        if (!state.isCurrentUserAdmin || state.isDeletingRoom) return
 
         viewModelScope.launch(ioDispatcher) {
             when (val result = removeUserUseCase(roomDetails.id, targetUid)) {
@@ -1021,7 +1033,8 @@ class RoomViewModel @AssistedInject constructor(
     }
 
     fun transferAdminRights(targetUid: String) {
-        if (!_uiState.value.isCurrentUserAdmin) return
+        val state = _uiState.value
+        if (!state.isCurrentUserAdmin || state.isDeletingRoom) return
 
         viewModelScope.launch(ioDispatcher) {
             when (val result = transferAdminRightsUseCase(roomDetails.id, targetUid)) {
@@ -1041,6 +1054,110 @@ class RoomViewModel @AssistedInject constructor(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    fun deleteRoom() {
+        val state = _uiState.value
+        if (!state.isCurrentUserAdmin ||
+            state.disconnectReason != null ||
+            !isConnectedToRoom.get() ||
+            state.isDeletingRoom ||
+            hasExitedRoom.get()
+        ) return
+        if (!isDeletingRoomFlag.compareAndSet(false, true)) return
+
+        pendingRoomDeletedWhileDeleting.set(false)
+        _uiState.update { it.copy(isDeletingRoom = true, errorMessage = null) }
+
+        viewModelScope.launch(ioDispatcher) {
+            try {
+                if (!networkMonitor.isOnline.first()) {
+                    isDeletingRoomFlag.set(false)
+                    val wasDeletedBeforeOfflineCheck = pendingRoomDeletedWhileDeleting.getAndSet(false)
+                    if (wasDeletedBeforeOfflineCheck) {
+                        handleDisconnected(RoomDisconnectReason.ROOM_DELETED)
+                    } else {
+                        _uiState.update {
+                            if (it.disconnectReason != null) {
+                                it.copy(isDeletingRoom = false)
+                            } else {
+                                it.copy(
+                                    isDeletingRoom = false,
+                                    isManagementSheetOpen = false,
+                                    errorMessage = "No internet connection"
+                                )
+                            }
+                        }
+                    }
+                    return@launch
+                }
+
+                when (val result = deleteRoomUseCase(roomDetails.id)) {
+                    is BaseResult.Success -> {
+                        hasExitedRoom.set(true)
+                        pendingRoomDeletedWhileDeleting.set(false)
+                        isConnectedToRoom.set(false)
+                        hasInitiatedJoin.set(false)
+                        stopBackgroundLoops()
+                        cancelTimerJob()
+                        timerRunner.stop()
+                        _uiState.update {
+                            it.copy(
+                                disconnectReason = null,
+                                isDeletingRoom = false,
+                                isManagementSheetOpen = false,
+                                isResultsSheetOpen = false,
+                                isExitConfirmationDialogShown = false,
+                                isActionButtonsVisible = false,
+                                syncStatusUi = SyncStatusUi.Hidden,
+                                typingState = it.typingState.toggleEditing(false),
+                                isRoomDeleted = true,
+                                errorMessage = null
+                            )
+                        }
+                    }
+
+                    is BaseResult.Error -> {
+                        isDeletingRoomFlag.set(false)
+                        val wasDeletedDuringRequest = pendingRoomDeletedWhileDeleting.getAndSet(false)
+
+                        when (result.exception) {
+                            RoomException.RoomNotFoundException -> {
+                                handleDisconnected(RoomDisconnectReason.ROOM_DELETED)
+                            }
+
+                            RoomException.UserNotInRoomException -> {
+                                if (wasDeletedDuringRequest) {
+                                    handleDisconnected(RoomDisconnectReason.ROOM_DELETED)
+                                } else if (_uiState.value.disconnectReason == null) {
+                                    handleDisconnected(RoomDisconnectReason.SESSION_EXPIRED)
+                                }
+                            }
+
+                            else -> {
+                                if (wasDeletedDuringRequest) {
+                                    handleDisconnected(RoomDisconnectReason.ROOM_DELETED)
+                                } else {
+                                    _uiState.update {
+                                        if (it.disconnectReason != null) {
+                                            it.copy(isDeletingRoom = false)
+                                        } else {
+                                            it.copy(
+                                                isDeletingRoom = false,
+                                                isManagementSheetOpen = false,
+                                                errorMessage = result.exception.toUserMessage("Failed to delete room")
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                isDeletingRoomFlag.set(false)
             }
         }
     }
@@ -1258,6 +1375,7 @@ class RoomViewModel @AssistedInject constructor(
 
     fun toggleManagementSheet(isShown: Boolean) {
         if (isShown && !_uiState.value.isCurrentUserAdmin) return
+        if (!isShown && _uiState.value.isDeletingRoom) return
         _uiState.update { uiState ->
             uiState.copy(isManagementSheetOpen = isShown)
         }

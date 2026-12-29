@@ -18,6 +18,7 @@ import com.kerymov.domain_room.models.RoomParticipant
 import com.kerymov.domain_room.models.RoomSession
 import com.kerymov.domain_room.models.RoomSessionEvent
 import com.kerymov.domain_room.useCases.AcknowledgeScrambleUseCase
+import com.kerymov.domain_room.useCases.DeleteRoomUseCase
 import com.kerymov.domain_room.useCases.FetchSolvesHistoryUseCase
 import com.kerymov.domain_room.useCases.ForceNewRoundUseCase
 import com.kerymov.domain_room.useCases.JoinRoomUseCase
@@ -79,6 +80,7 @@ class RoomViewModelTest {
     private lateinit var forceNewRoundUseCase: ForceNewRoundUseCase
     private lateinit var removeUserUseCase: RemoveUserUseCase
     private lateinit var transferAdminRightsUseCase: TransferAdminRightsUseCase
+    private lateinit var deleteRoomUseCase: DeleteRoomUseCase
     private lateinit var prewarmScrambleUseCase: PrewarmScrambleUseCase
     private lateinit var isOnlineFlow: MutableStateFlow<Boolean>
     private lateinit var networkMonitor: NetworkMonitor
@@ -126,6 +128,7 @@ class RoomViewModelTest {
         forceNewRoundUseCase = mockk()
         removeUserUseCase = mockk()
         transferAdminRightsUseCase = mockk()
+        deleteRoomUseCase = mockk()
         prewarmScrambleUseCase = mockk(relaxed = true)
         isOnlineFlow = MutableStateFlow(true)
         networkMonitor = object : NetworkMonitor {
@@ -148,6 +151,7 @@ class RoomViewModelTest {
         coEvery { forceNewRoundUseCase("room-1", any()) } returns BaseResult.Success(Unit)
         coEvery { removeUserUseCase("room-1", any()) } returns BaseResult.Success(Unit)
         coEvery { transferAdminRightsUseCase("room-1", any()) } returns BaseResult.Success(Unit)
+        coEvery { deleteRoomUseCase("room-1") } returns BaseResult.Success(Unit)
     }
 
     @After
@@ -171,6 +175,7 @@ class RoomViewModelTest {
         forceNewRoundUseCase = forceNewRoundUseCase,
         removeUserUseCase = removeUserUseCase,
         transferAdminRightsUseCase = transferAdminRightsUseCase,
+        deleteRoomUseCase = deleteRoomUseCase,
         prewarmScrambleUseCase = prewarmScrambleUseCase,
         networkMonitor = networkMonitor,
         ioDispatcher = testDispatcher,
@@ -1213,5 +1218,214 @@ class RoomViewModelTest {
         )
         assertEquals(SyncStatusUi.Hidden, viewModel.uiState.value.syncStatusUi)
         viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `admin deleteRoom sets isRoomDeleted, closes management sheet, leaves disconnectReason null, and skips leaveRoomUseCase`() = runTest {
+        val viewModel = createViewModel()
+        viewModel.toggleManagementSheet(true)
+        assertTrue(viewModel.uiState.value.isManagementSheetOpen)
+
+        viewModel.deleteRoom()
+
+        val state = viewModel.uiState.value
+        assertTrue(state.isRoomDeleted)
+        assertFalse(state.isDeletingRoom)
+        assertFalse(state.isManagementSheetOpen)
+        assertEquals(null, state.disconnectReason)
+        coVerify(exactly = 1) { deleteRoomUseCase("room-1") }
+        coVerify(exactly = 0) { leaveRoomUseCase(any()) }
+    }
+
+    @Test
+    fun `admin deleteRoom suppresses ROOM_DELETED disconnect race while deletion is in flight`() = runTest {
+        val deleteDeferred = CompletableDeferred<BaseResult<Unit>>()
+        coEvery { deleteRoomUseCase("room-1") } coAnswers { deleteDeferred.await() }
+
+        val viewModel = createViewModel()
+        viewModel.toggleManagementSheet(true)
+        viewModel.deleteRoom()
+
+        assertTrue(viewModel.uiState.value.isDeletingRoom)
+        // Cannot dismiss sheet while deletion is in flight
+        viewModel.toggleManagementSheet(false)
+        assertTrue(viewModel.uiState.value.isManagementSheetOpen)
+
+        sessionFlow.emit(syncedEvent(RoomSessionEvent.Disconnected(RoomDisconnectReason.ROOM_DELETED)))
+        assertEquals(null, viewModel.uiState.value.disconnectReason)
+
+        deleteDeferred.complete(BaseResult.Success(Unit))
+
+        val state = viewModel.uiState.value
+        assertTrue(state.isRoomDeleted)
+        assertFalse(state.isDeletingRoom)
+        assertFalse(state.isManagementSheetOpen)
+        assertEquals(null, state.disconnectReason)
+        coVerify(exactly = 0) { leaveRoomUseCase(any()) }
+    }
+
+    @Test
+    fun `non-admin calling deleteRoom does not invoke deleteRoomUseCase`() = runTest {
+        val viewModel = createViewModel()
+        sessionFlow.emit(
+            syncedEvent(
+                RoomSessionEvent.Active(
+                    RoomSession(
+                        roomId = "room-1",
+                        roomName = "Test Room",
+                        event = Event.THREE_BY_THREE,
+                        administratorUid = "uid-other-admin",
+                        administratorName = "Other Admin",
+                        currentSolveNumber = 1,
+                        currentSolve = Solve(1, Scramble("R U", "<svg/>"), emptyList()),
+                        isCurrentRoundReady = true,
+                        acknowledgedUsersCount = 1,
+                        requiredAckUsersCount = 1,
+                        hasCurrentUserAcknowledged = true,
+                        areAllConnectedUsersFinishedCurrentSolve = false,
+                        hasStaleUsers = false,
+                        isAdminStaleOrAbsent = false,
+                        connectedUsers = listOf(
+                            RoomParticipant("uid-other-admin", "Other Admin", isAdmin = true),
+                            RoomParticipant("uid-admin", "Admin", isAdmin = false)
+                        ),
+                        allParticipantNames = mapOf("uid-other-admin" to "Other Admin", "uid-admin" to "Admin"),
+                        usersLimit = 10
+                    )
+                )
+            )
+        )
+
+        viewModel.deleteRoom()
+
+        assertFalse(viewModel.uiState.value.isDeletingRoom)
+        assertFalse(viewModel.uiState.value.isRoomDeleted)
+        coVerify(exactly = 0) { deleteRoomUseCase(any()) }
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `deleteRoom fails fast when offline`() = runTest {
+        val viewModel = createViewModel()
+        viewModel.toggleManagementSheet(true)
+        isOnlineFlow.value = false
+
+        viewModel.deleteRoom()
+
+        val state = viewModel.uiState.value
+        assertFalse(state.isDeletingRoom)
+        assertFalse(state.isManagementSheetOpen)
+        assertFalse(state.isRoomDeleted)
+        assertEquals("No internet connection", state.errorMessage)
+        coVerify(exactly = 0) { deleteRoomUseCase(any()) }
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `deleteRoom surfaces error and closes management sheet on failure`() = runTest {
+        coEvery { deleteRoomUseCase("room-1") } returns BaseResult.Error(RoomException.NotRoomAdminException)
+        val viewModel = createViewModel()
+        viewModel.toggleManagementSheet(true)
+
+        viewModel.deleteRoom()
+
+        val state = viewModel.uiState.value
+        assertFalse(state.isDeletingRoom)
+        assertFalse(state.isManagementSheetOpen)
+        assertFalse(state.isRoomDeleted)
+        assertEquals("Only the room administrator can perform this action", state.errorMessage)
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `deleteRoom returning RoomNotFoundException disconnects with ROOM_DELETED`() = runTest {
+        coEvery { deleteRoomUseCase("room-1") } returns BaseResult.Error(RoomException.RoomNotFoundException)
+        val viewModel = createViewModel()
+        viewModel.toggleManagementSheet(true)
+
+        viewModel.deleteRoom()
+
+        val state = viewModel.uiState.value
+        assertEquals(RoomDisconnectReason.ROOM_DELETED, state.disconnectReason)
+        assertFalse(state.isDeletingRoom)
+        assertFalse(state.isManagementSheetOpen)
+        assertFalse(state.isRoomDeleted)
+        assertEquals(null, state.errorMessage)
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `deleteRoom returning UserNotInRoomException disconnects with SESSION_EXPIRED`() = runTest {
+        coEvery { deleteRoomUseCase("room-1") } returns BaseResult.Error(RoomException.UserNotInRoomException)
+        val viewModel = createViewModel()
+        viewModel.toggleManagementSheet(true)
+
+        viewModel.deleteRoom()
+
+        val state = viewModel.uiState.value
+        assertEquals(RoomDisconnectReason.SESSION_EXPIRED, state.disconnectReason)
+        assertFalse(state.isDeletingRoom)
+        assertFalse(state.isManagementSheetOpen)
+        assertFalse(state.isRoomDeleted)
+        assertEquals(null, state.errorMessage)
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `deleteRoom error after concurrent ROOM_DELETED emission disconnects with ROOM_DELETED and no stale error`() = runTest {
+        val deleteDeferred = CompletableDeferred<BaseResult<Unit>>()
+        coEvery { deleteRoomUseCase("room-1") } coAnswers { deleteDeferred.await() }
+
+        val viewModel = createViewModel()
+        viewModel.toggleManagementSheet(true)
+        viewModel.deleteRoom()
+
+        sessionFlow.emit(syncedEvent(RoomSessionEvent.Disconnected(RoomDisconnectReason.ROOM_DELETED)))
+        assertEquals(null, viewModel.uiState.value.disconnectReason)
+
+        deleteDeferred.complete(BaseResult.Error(RoomException.PermissionDeniedException))
+
+        val state = viewModel.uiState.value
+        assertEquals(RoomDisconnectReason.ROOM_DELETED, state.disconnectReason)
+        assertFalse(state.isDeletingRoom)
+        assertFalse(state.isManagementSheetOpen)
+        assertFalse(state.isRoomDeleted)
+        assertEquals(null, state.errorMessage)
+        viewModel.leaveRoom()
+    }
+
+    @Test
+    fun `deleteRoom does not invoke deleteRoomUseCase before join completes`() = runTest {
+        val joinDeferred = CompletableDeferred<BaseResult<Unit>>()
+        coEvery { joinRoomUseCase("room-1") } coAnswers { joinDeferred.await() }
+
+        val viewModel = createViewModel()
+        viewModel.deleteRoom()
+
+        assertFalse(viewModel.uiState.value.isDeletingRoom)
+        assertFalse(viewModel.uiState.value.isRoomDeleted)
+        coVerify(exactly = 0) { deleteRoomUseCase(any()) }
+
+        viewModel.leaveRoom()
+        joinDeferred.complete(BaseResult.Success(Unit))
+    }
+
+    @Test
+    fun `other admin actions are ignored while deleteRoom is in flight`() = runTest {
+        val deleteDeferred = CompletableDeferred<BaseResult<Unit>>()
+        coEvery { deleteRoomUseCase("room-1") } coAnswers { deleteDeferred.await() }
+
+        val viewModel = createViewModel()
+        viewModel.deleteRoom()
+
+        viewModel.forceNewRound()
+        viewModel.removeUser("uid-2")
+        viewModel.transferAdminRights("uid-2")
+
+        coVerify(exactly = 0) { forceNewRoundUseCase(any(), any()) }
+        coVerify(exactly = 0) { removeUserUseCase(any(), any()) }
+        coVerify(exactly = 0) { transferAdminRightsUseCase(any(), any()) }
+
+        deleteDeferred.complete(BaseResult.Success(Unit))
     }
 }

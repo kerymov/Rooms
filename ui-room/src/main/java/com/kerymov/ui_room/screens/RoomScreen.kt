@@ -57,6 +57,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
@@ -177,7 +178,12 @@ fun RoomScreen(
     val view = LocalView.current
 
     val resultsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val managementSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val managementSheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { targetValue ->
+            !(targetValue == SheetValue.Hidden && roomUiState.value.isDeletingRoom)
+        }
+    )
     val topAppBarScrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(canScroll = { false })
 
     val isConnectedToRoom by remember {
@@ -244,6 +250,16 @@ fun RoomScreen(
 
     val isCurrentUserAdmin by remember {
         derivedStateOf { roomUiState.value.isCurrentUserAdmin }
+    }
+
+    val isRoomDeleted by remember {
+        derivedStateOf { roomUiState.value.isRoomDeleted }
+    }
+
+    LaunchedEffect(isRoomDeleted) {
+        if (isRoomDeleted) {
+            onExit()
+        }
     }
 
     val isTimerActive by remember {
@@ -362,9 +378,11 @@ fun RoomScreen(
             participants = currentState.connectedParticipants,
             currentUserUid = currentState.currentUserUid,
             isForcingNewRound = currentState.isForcingNewRound,
+            isDeletingRoom = currentState.isDeletingRoom,
             onForceNewRound = roomViewModel::forceNewRound,
             onTransferAdminRights = roomViewModel::transferAdminRights,
             onRemoveUser = roomViewModel::removeUser,
+            onDeleteRoom = roomViewModel::deleteRoom,
             onDismissRequest = { roomViewModel.toggleManagementSheet(false) },
             modifier = Modifier.fillMaxWidth()
         )
