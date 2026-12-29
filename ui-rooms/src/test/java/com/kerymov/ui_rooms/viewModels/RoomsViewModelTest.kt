@@ -8,7 +8,6 @@ import com.kerymov.domain_core.sync.SyncedData
 import com.kerymov.domain_core.utils.BaseResult
 import com.kerymov.domain_rooms.models.Room
 import com.kerymov.domain_rooms.useCases.CreateRoomUseCase
-import com.kerymov.domain_rooms.useCases.DeleteRoomUseCase
 import com.kerymov.domain_rooms.useCases.GetRoomsUseCase
 import com.kerymov.domain_rooms.useCases.LoginRoomUseCase
 import com.kerymov.domain_rooms.useCases.RefreshRoomsUseCase
@@ -36,7 +35,6 @@ class RoomsViewModelTest {
     private lateinit var refreshRoomsUseCase: RefreshRoomsUseCase
     private lateinit var createRoomUseCase: CreateRoomUseCase
     private lateinit var loginRoomUseCase: LoginRoomUseCase
-    private lateinit var deleteRoomUseCase: DeleteRoomUseCase
     private lateinit var roomsStream: MutableSharedFlow<SyncedData<List<Room>>>
     private var createdViewModel: RoomsViewModel? = null
 
@@ -48,7 +46,6 @@ class RoomsViewModelTest {
         refreshRoomsUseCase = mockk()
         createRoomUseCase = mockk(relaxed = true)
         loginRoomUseCase = mockk(relaxed = true)
-        deleteRoomUseCase = mockk(relaxed = true)
         roomsStream = MutableSharedFlow(replay = 1)
 
         every { getRoomsUseCase.invoke() } returns roomsStream
@@ -65,7 +62,6 @@ class RoomsViewModelTest {
         refreshRoomsUseCase = refreshRoomsUseCase,
         createRoomUseCase = createRoomUseCase,
         loginRoomUseCase = loginRoomUseCase,
-        deleteRoomUseCase = deleteRoomUseCase,
         ioDispatcher = testDispatcher
     ).also { createdViewModel = it }
 

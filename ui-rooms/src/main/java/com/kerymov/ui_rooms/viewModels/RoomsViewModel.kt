@@ -11,7 +11,6 @@ import com.kerymov.domain_core.utils.coroutines.IoDispatcher
 import com.kerymov.domain_rooms.exceptions.RoomsException
 import com.kerymov.domain_rooms.models.Room
 import com.kerymov.domain_rooms.useCases.CreateRoomUseCase
-import com.kerymov.domain_rooms.useCases.DeleteRoomUseCase
 import com.kerymov.domain_rooms.useCases.GetRoomsUseCase
 import com.kerymov.domain_rooms.useCases.LoginRoomUseCase
 import com.kerymov.domain_rooms.useCases.RefreshRoomsUseCase
@@ -64,7 +63,6 @@ class RoomsViewModel @Inject constructor(
     private val refreshRoomsUseCase: RefreshRoomsUseCase,
     private val createRoomUseCase: CreateRoomUseCase,
     private val loginRoomUseCase: LoginRoomUseCase,
-    private val deleteRoomUseCase: DeleteRoomUseCase,
     @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
 
@@ -397,59 +395,6 @@ class RoomsViewModel @Inject constructor(
                             }
                             RoomsException.RoomNotFoundException -> {
                                 Error(code = null, message = "Room no longer exists")
-                            }
-                            else -> {
-                                Error(code = null, message = "Unknown error has occurred")
-                            }
-                        }
-
-                        state.copy(
-                            error = error,
-                            currentRoomDetails = null,
-                            loadingState = LoadingState.NONE
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    fun deleteRoom(id: String) {
-        viewModelScope.launch(ioDispatcher) {
-            _uiState.update { state ->
-                state.copy(
-                    loadingState = LoadingState.LOADING
-                )
-            }
-
-            val result = deleteRoomUseCase.invoke(id)
-
-            _uiState.update { state ->
-                when (result) {
-                    is BaseResult.Success -> state.copy(
-                        roomsStatus = when (val status = state.roomsStatus) {
-                            is RoomsStatus.Success -> RoomsStatus.Success(
-                                rooms = status.rooms.filter { room -> room.id != id }
-                            )
-                            else -> status
-                        },
-                        error = null,
-                        loadingState = LoadingState.NONE
-                    )
-
-                    is BaseResult.Error -> {
-                        val error = when (val exception = result.exception) {
-                            is CommonException.ConnectionException -> {
-                                Error(code = null, message = "No internet connection")
-                            }
-                            is CommonException.BackendException -> {
-                                Error(code = null, message = exception.message ?: "Backend error")
-                            }
-                            RoomsException.RoomNotFoundException -> {
-                                Error(code = null, message = "Room no longer exists")
-                            }
-                            RoomsException.UnauthorizedRoomActionException -> {
-                                Error(code = null, message = "Only the room administrator can delete this room")
                             }
                             else -> {
                                 Error(code = null, message = "Unknown error has occurred")
