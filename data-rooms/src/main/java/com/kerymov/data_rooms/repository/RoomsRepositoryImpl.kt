@@ -6,8 +6,6 @@ import com.kerymov.data_core.firestore.FirestoreExceptionMapper
 import com.kerymov.data_core.firestore.observeFirestoreWithSyncStatus
 import com.kerymov.data_rooms.dataSources.RemoteRoomsDataSource
 import com.kerymov.data_rooms.dataSources.RoomAlreadyExistsFirestoreException
-import com.kerymov.data_rooms.dataSources.RoomNotFoundFirestoreException
-import com.kerymov.data_rooms.dataSources.UnauthorizedFirestoreException
 import com.kerymov.data_rooms.models.RoomFirestoreDto
 import com.kerymov.data_rooms.models.mappers.toDomainRoom
 import com.kerymov.data_rooms.models.mappers.toDomainRoomDetails
@@ -148,34 +146,12 @@ class RoomsRepositoryImpl(
         }
     }
 
-    override suspend fun deleteRoom(id: String): BaseResult<Boolean> = withContext(dispatcher) {
-        val currentUid = userProvider.userUid.firstOrNull()
-        if (currentUid.isNullOrBlank()) {
-            return@withContext BaseResult.Error(RoomsException.UnauthorizedRoomActionException)
-        }
-
-        try {
-            val deleted = remoteDataSource.deleteRoom(roomId = id, currentUserUid = currentUid)
-            BaseResult.Success(deleted)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            BaseResult.Error(mapException(e))
-        }
-    }
-
     private fun mapException(throwable: Throwable): AppException {
         Log.e(TAG, "Firestore operation failed", throwable)
         return firestoreExceptionMapper.map(throwable) { error ->
             when (error) {
                 is RoomAlreadyExistsFirestoreException -> {
                     RoomsException.RoomWithSameNameAlreadyExistsException
-                }
-                is RoomNotFoundFirestoreException -> {
-                    RoomsException.RoomNotFoundException
-                }
-                is UnauthorizedFirestoreException -> {
-                    RoomsException.UnauthorizedRoomActionException
                 }
                 is FirebaseFirestoreException -> when (error.code) {
                     FirebaseFirestoreException.Code.PERMISSION_DENIED,

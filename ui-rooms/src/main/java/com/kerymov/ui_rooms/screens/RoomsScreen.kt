@@ -1,11 +1,8 @@
-@file:OptIn(ExperimentalFoundationApi::class)
-
 package com.kerymov.ui_rooms.screens
 
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,17 +23,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
-import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SheetState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.material3.contentColorFor
@@ -100,10 +93,6 @@ fun RoomsScreen(
     var roomPasswordToLogin by rememberSaveable { mutableStateOf("") }
     var isLoginError by rememberSaveable { mutableStateOf(false) }
     var shouldShowLoginDialog by rememberSaveable { mutableStateOf(false) }
-
-    var roomIdToDelete by rememberSaveable { mutableStateOf<String?>(null) }
-    var isDeleteRoomSheetOpen by rememberSaveable { mutableStateOf(false) }
-    val deleteRoomSheetState = rememberModalBottomSheetState()
 
     val roomsUiState by roomsViewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -191,10 +180,6 @@ fun RoomsScreen(
                                     shouldShowLoginDialog = true
                                 }
                             },
-                            onLongItemClick = { itemId ->
-                                isDeleteRoomSheetOpen = true
-                                roomIdToDelete = itemId
-                            },
                             onCreateNewRoomClick = { roomsViewModel.toggleCreateRoomBottomSheet(isOpen = true) },
                             topAppBarScrollBehavior = topAppBarScrollBehavior
                         )
@@ -254,28 +239,6 @@ fun RoomsScreen(
                 }
             )
         }
-
-        if (isDeleteRoomSheetOpen) {
-            val localUser = LocalUser.current
-            val roomToDelete = (roomsUiState.roomsStatus as? RoomsStatus.Success)?.rooms?.find { it.id == roomIdToDelete }
-            val isAdministrator = !localUser?.uid.isNullOrBlank() &&
-                roomToDelete?.administratorUid == localUser?.uid
-
-            DeleteRoomModalBottomSheet(
-                sheetState = deleteRoomSheetState,
-                onDismissRequest = {
-                    isDeleteRoomSheetOpen = false
-                    roomIdToDelete = null
-                },
-                onDeleteClick = {
-                    roomsViewModel.deleteRoom(roomIdToDelete ?: "")
-                    isDeleteRoomSheetOpen = false
-                    roomIdToDelete = null
-                },
-                isDeleteButtonEnabled = isAdministrator,
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
     }
 }
 
@@ -284,7 +247,6 @@ fun RoomsScreen(
 private fun Content(
     rooms: List<RoomUi>,
     onItemClick: (id: String, name: String, isOpen: Boolean) -> Unit,
-    onLongItemClick: (id: String) -> Unit,
     onCreateNewRoomClick: () -> Unit,
     topAppBarScrollBehavior: TopAppBarScrollBehavior = TopAppBarDefaults.enterAlwaysScrollBehavior(),
 ) = Box(
@@ -298,7 +260,6 @@ private fun Content(
         RoomsGrid(
             rooms = rooms,
             onItemClick = onItemClick,
-            onLongItemClick = onLongItemClick,
             modifier = Modifier
                 .nestedScroll(topAppBarScrollBehavior.nestedScrollConnection)
         )
@@ -309,7 +270,6 @@ private fun Content(
 private fun RoomsGrid(
     rooms: List<RoomUi>,
     onItemClick: (id: String, name: String, isOpen: Boolean) -> Unit,
-    onLongItemClick: (id: String) -> Unit,
     modifier: Modifier = Modifier
 ) = LazyVerticalGrid(
     columns = GridCells.Adaptive(148.dp),
@@ -333,20 +293,17 @@ private fun RoomsGrid(
             onClick = {
                 onItemClick(item.id, item.name, accessStatus != RoomAccessStatus.LOCKED)
             },
-            onLongClick = { onLongItemClick(item.id) },
             modifier = Modifier.padding(4.dp)
         )
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RoomCard(
     name: String,
     event: EventUi,
     accessStatus: RoomAccessStatus,
     onClick: () -> Unit,
-    onLongClick: () -> Unit,
     modifier: Modifier = Modifier
 ) = Column(
     horizontalAlignment = Alignment.CenterHorizontally,
@@ -359,10 +316,7 @@ private fun RoomCard(
             shape = RoundedCornerShape(16.dp)
         )
         .width(148.dp)
-        .combinedClickable(
-            onClick = onClick,
-            onLongClick = onLongClick
-        )
+        .clickable(onClick = onClick)
 ) {
     Box(modifier = Modifier.fillMaxWidth()) {
         Icon(
@@ -493,48 +447,6 @@ fun ErrorView(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun DeleteRoomModalBottomSheet(
-    sheetState: SheetState,
-    onDismissRequest: () -> Unit,
-    onDeleteClick: () -> Unit,
-    isDeleteButtonEnabled: Boolean,
-    modifier: Modifier = Modifier,
-) = ModalBottomSheet(
-    sheetState = sheetState,
-    onDismissRequest = onDismissRequest,
-    containerColor = MaterialTheme.colorScheme.background,
-    dragHandle = { BottomSheetDefaults.DragHandle(color = MaterialTheme.colorScheme.primary) },
-    modifier = modifier,
-) {
-    Column(
-        modifier = modifier
-            .background(
-                color = MaterialTheme.colorScheme.background,
-                shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
-            )
-            .fillMaxWidth()
-            .padding(4.dp)
-            .padding(bottom = 32.dp)
-    ) {
-        TextButton(
-            onClick = { onDeleteClick() },
-            enabled = isDeleteButtonEnabled,
-            colors = ButtonDefaults.textButtonColors(
-                contentColor = MaterialTheme.colorScheme.error,
-                disabledContentColor = MaterialTheme.colorScheme.outlineVariant
-            )
-        ) {
-            Text(
-                text = "Delete room",
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
-    }
-}
-
 @Preview(name = "Open room")
 @Composable
 fun OpenRoomCardPreview() {
@@ -543,8 +455,7 @@ fun OpenRoomCardPreview() {
             name = "Room name",
             event = EventUi.THREE_BY_THREE,
             accessStatus = RoomAccessStatus.OPEN,
-            onClick = { },
-            onLongClick = { }
+            onClick = { }
         )
     }
 }
@@ -557,8 +468,7 @@ fun LockedRoomCardPreview() {
             name = "Room name",
             event = EventUi.THREE_BY_THREE,
             accessStatus = RoomAccessStatus.LOCKED,
-            onClick = { },
-            onLongClick = { }
+            onClick = { }
         )
     }
 }
@@ -571,8 +481,7 @@ fun UnlockedRoomCardPreview() {
             name = "Room name",
             event = EventUi.THREE_BY_THREE,
             accessStatus = RoomAccessStatus.UNLOCKED,
-            onClick = { },
-            onLongClick = { }
+            onClick = { }
         )
     }
 }

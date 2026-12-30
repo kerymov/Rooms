@@ -44,6 +44,9 @@ class RemoteRoomDataSource @Inject constructor(
     private fun userSessionDoc(uid: String) =
         firestore.collection(USER_SESSIONS_COLLECTION).document(uid)
 
+    private fun roomNameDoc(normalizedNameHash: String) =
+        firestore.collection(ROOM_NAMES_COLLECTION).document(normalizedNameHash)
+
     fun observeRoom(roomId: String): Flow<FirestoreSnapshot<LiveRoomFirestoreDto?>> {
         // Exposes MetadataChanges.INCLUDE snapshots (including isFromCache / hasPendingWrites).
         // RoomRepositoryImpl strictly guards disconnect/deletion evaluation on !isFromCache so
@@ -624,6 +627,58 @@ class RemoteRoomDataSource @Inject constructor(
         }.await()
     }
 
+    suspend fun deleteRoom(
+        roomId: String,
+        adminUid: String
+    ) {
+        firestore.runTransaction { transaction ->
+            val roomRef = roomDoc(roomId)
+            val sessionRef = userSessionDoc(adminUid)
+
+            val roomSnapshot = transaction.get(roomRef)
+            val sessionSnapshot = transaction.get(sessionRef)
+
+            if (!roomSnapshot.exists()) {
+                throw RoomNotFoundDataException()
+            }
+
+            val room = roomSnapshot.toObject(LiveRoomFirestoreDto::class.java)?.copy(id = roomSnapshot.id)
+                ?: throw RoomNotFoundDataException()
+
+            val callerEntry = room.connectedUsers[adminUid]
+            if (callerEntry == null || !callerEntry.isValidParticipant(adminUid)) {
+                throw UserNotInRoomDataException()
+            }
+
+            if (room.administratorUid != adminUid) {
+                throw NotRoomAdminDataException()
+            }
+
+            val nameRef = room.normalizedNameHash
+                .takeIf { it.isNotBlank() }
+                ?.let { roomNameDoc(it) }
+            val nameSnapshot = nameRef?.let { transaction.get(it) }
+
+            transaction.delete(roomRef)
+            if (nameRef != null && nameSnapshot?.exists() == true) {
+                val reservedRoomId = nameSnapshot.getString(FIELD_ROOM_ID)
+                if (reservedRoomId == null || reservedRoomId == roomId) {
+                    transaction.delete(nameRef)
+                }
+            }
+            if (sessionSnapshot.exists() && sessionSnapshot.getString(FIELD_ACTIVE_ROOM_ID) == roomId) {
+                transaction.update(
+                    sessionRef,
+                    mapOf(
+                        FIELD_ACTIVE_ROOM_ID to null,
+                        FIELD_UPDATED_AT to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+            Unit
+        }.await()
+    }
+
     private fun buildLeaveRoomUpdates(
         room: LiveRoomFirestoreDto,
         uid: String,
@@ -683,6 +738,7 @@ class RemoteRoomDataSource @Inject constructor(
         const val CLIENT_WRITE_STALE_THRESHOLD_MS = STALE_USER_THRESHOLD_MS + CLIENT_STALE_TAKEOVER_BUFFER_MS
 
         const val ROOMS_COLLECTION = "rooms"
+        const val ROOM_NAMES_COLLECTION = "roomNames"
         const val SOLVES_SUBCOLLECTION = "solves"
         const val USER_SESSIONS_COLLECTION = "userSessions"
 
@@ -713,6 +769,7 @@ class RemoteRoomDataSource @Inject constructor(
         const val FIELD_SUBMITTED_AT = "submittedAt"
 
         const val FIELD_ACTIVE_ROOM_ID = "activeRoomId"
+        const val FIELD_ROOM_ID = "roomId"
         const val FIELD_UPDATED_AT = "updatedAt"
     }
 }

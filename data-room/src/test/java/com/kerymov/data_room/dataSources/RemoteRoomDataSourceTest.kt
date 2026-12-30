@@ -37,9 +37,11 @@ class RemoteRoomDataSourceTest {
 
     private lateinit var firestore: FirebaseFirestore
     private lateinit var roomsCollection: CollectionReference
+    private lateinit var roomNamesCollection: CollectionReference
     private lateinit var userSessionsCollection: CollectionReference
     private lateinit var solvesCollection: CollectionReference
     private lateinit var roomDocRef: DocumentReference
+    private lateinit var roomNameDocRef: DocumentReference
     private lateinit var sessionDocRef: DocumentReference
     private lateinit var solveDocRef: DocumentReference
     private lateinit var dataSource: RemoteRoomDataSource
@@ -50,15 +52,19 @@ class RemoteRoomDataSourceTest {
     fun setUp() {
         firestore = mockk(relaxed = true)
         roomsCollection = mockk(relaxed = true)
+        roomNamesCollection = mockk(relaxed = true)
         userSessionsCollection = mockk(relaxed = true)
         solvesCollection = mockk(relaxed = true)
         roomDocRef = mockk(relaxed = true)
+        roomNameDocRef = mockk(relaxed = true)
         sessionDocRef = mockk(relaxed = true)
         solveDocRef = mockk(relaxed = true)
 
         every { firestore.collection("rooms") } returns roomsCollection
+        every { firestore.collection("roomNames") } returns roomNamesCollection
         every { firestore.collection("userSessions") } returns userSessionsCollection
         every { roomsCollection.document("room-1") } returns roomDocRef
+        every { roomNamesCollection.document(any()) } returns roomNameDocRef
         every { userSessionsCollection.document(any()) } returns sessionDocRef
         every { roomDocRef.collection("solves") } returns solvesCollection
         every { solvesCollection.document(any()) } returns solveDocRef
@@ -359,5 +365,255 @@ class RemoteRoomDataSourceTest {
             assertEquals("room-1", fresh.data?.id)
             cancelAndIgnoreRemainingEvents()
         }
+    }
+
+    @Test
+    fun `deleteRoom deletes room doc, existing roomNames doc, and clears activeRoomId for admin`() = runTest {
+        val adminEntry = ConnectedUserFirestoreDto(
+            uid = "admin-uid",
+            username = "Admin",
+            joinedAt = Timestamp(Date(nowMillis - 60_000L)),
+            lastHeartbeatAt = Timestamp(Date(nowMillis - 5_000L))
+        )
+        val room = LiveRoomFirestoreDto(
+            id = "room-1",
+            name = "Test",
+            administratorUid = "admin-uid",
+            connectedUsers = mapOf("admin-uid" to adminEntry),
+            normalizedNameHash = "name-hash-1"
+        )
+        val roomSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns true
+            every { id } returns "room-1"
+            every { toObject(LiveRoomFirestoreDto::class.java) } returns room
+        }
+        val sessionSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns true
+            every { getString("activeRoomId") } returns "room-1"
+        }
+        val nameSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns true
+            every { getString("roomId") } returns "room-1"
+        }
+        val transaction = mockk<Transaction>(relaxed = true) {
+            every { get(roomDocRef) } returns roomSnapshot
+            every { get(sessionDocRef) } returns sessionSnapshot
+            every { get(roomNameDocRef) } returns nameSnapshot
+        }
+        every { firestore.runTransaction(any<Transaction.Function<Unit>>()) } answers {
+            firstArg<Transaction.Function<Unit>>().apply(transaction)
+            Tasks.forResult(Unit)
+        }
+
+        dataSource.deleteRoom("room-1", "admin-uid")
+
+        verify(exactly = 1) { transaction.get(roomNameDocRef) }
+        verify(exactly = 1) { transaction.delete(roomDocRef) }
+        verify(exactly = 1) { transaction.delete(roomNameDocRef) }
+        verify(exactly = 1) {
+            transaction.update(
+                sessionDocRef,
+                match<Map<String, Any>> { it["activeRoomId"] == null }
+            )
+        }
+    }
+
+    @Test
+    fun `deleteRoom skips deleting roomNames doc when owned by a different room`() = runTest {
+        val adminEntry = ConnectedUserFirestoreDto(
+            uid = "admin-uid",
+            username = "Admin",
+            joinedAt = Timestamp(Date(nowMillis - 60_000L)),
+            lastHeartbeatAt = Timestamp(Date(nowMillis - 5_000L))
+        )
+        val room = LiveRoomFirestoreDto(
+            id = "room-1",
+            name = "Test",
+            administratorUid = "admin-uid",
+            connectedUsers = mapOf("admin-uid" to adminEntry),
+            normalizedNameHash = "name-hash-1"
+        )
+        val roomSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns true
+            every { id } returns "room-1"
+            every { toObject(LiveRoomFirestoreDto::class.java) } returns room
+        }
+        val sessionSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns false
+        }
+        val nameSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns true
+            every { getString("roomId") } returns "other-room-id"
+        }
+        val transaction = mockk<Transaction>(relaxed = true) {
+            every { get(roomDocRef) } returns roomSnapshot
+            every { get(sessionDocRef) } returns sessionSnapshot
+            every { get(roomNameDocRef) } returns nameSnapshot
+        }
+        every { firestore.runTransaction(any<Transaction.Function<Unit>>()) } answers {
+            firstArg<Transaction.Function<Unit>>().apply(transaction)
+            Tasks.forResult(Unit)
+        }
+
+        dataSource.deleteRoom("room-1", "admin-uid")
+
+        verify(exactly = 1) { transaction.delete(roomDocRef) }
+        verify(exactly = 0) { transaction.delete(roomNameDocRef) }
+    }
+
+    @Test
+    fun `deleteRoom skips deleting roomNames doc when missing`() = runTest {
+        val adminEntry = ConnectedUserFirestoreDto(
+            uid = "admin-uid",
+            username = "Admin",
+            joinedAt = Timestamp(Date(nowMillis - 60_000L)),
+            lastHeartbeatAt = Timestamp(Date(nowMillis - 5_000L))
+        )
+        val room = LiveRoomFirestoreDto(
+            id = "room-1",
+            name = "Test",
+            administratorUid = "admin-uid",
+            connectedUsers = mapOf("admin-uid" to adminEntry),
+            normalizedNameHash = "missing-hash"
+        )
+        val roomSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns true
+            every { id } returns "room-1"
+            every { toObject(LiveRoomFirestoreDto::class.java) } returns room
+        }
+        val sessionSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns false
+        }
+        val nameSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns false
+        }
+        val transaction = mockk<Transaction>(relaxed = true) {
+            every { get(roomDocRef) } returns roomSnapshot
+            every { get(sessionDocRef) } returns sessionSnapshot
+            every { get(roomNameDocRef) } returns nameSnapshot
+        }
+        every { firestore.runTransaction(any<Transaction.Function<Unit>>()) } answers {
+            firstArg<Transaction.Function<Unit>>().apply(transaction)
+            Tasks.forResult(Unit)
+        }
+
+        dataSource.deleteRoom("room-1", "admin-uid")
+
+        verify(exactly = 1) { transaction.delete(roomDocRef) }
+        verify(exactly = 0) { transaction.delete(roomNameDocRef) }
+        verify(exactly = 0) { transaction.update(sessionDocRef, any<Map<String, Any>>()) }
+    }
+
+    @Test
+    fun `deleteRoom skips roomNames lookup when normalizedNameHash is blank`() = runTest {
+        val adminEntry = ConnectedUserFirestoreDto(
+            uid = "admin-uid",
+            username = "Admin",
+            joinedAt = Timestamp(Date(nowMillis - 60_000L)),
+            lastHeartbeatAt = Timestamp(Date(nowMillis - 5_000L))
+        )
+        val room = LiveRoomFirestoreDto(
+            id = "room-1",
+            name = "Test",
+            administratorUid = "admin-uid",
+            connectedUsers = mapOf("admin-uid" to adminEntry),
+            normalizedNameHash = ""
+        )
+        val roomSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns true
+            every { id } returns "room-1"
+            every { toObject(LiveRoomFirestoreDto::class.java) } returns room
+        }
+        val sessionSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns false
+        }
+        val transaction = mockk<Transaction>(relaxed = true) {
+            every { get(roomDocRef) } returns roomSnapshot
+            every { get(sessionDocRef) } returns sessionSnapshot
+        }
+        every { firestore.runTransaction(any<Transaction.Function<Unit>>()) } answers {
+            firstArg<Transaction.Function<Unit>>().apply(transaction)
+            Tasks.forResult(Unit)
+        }
+
+        dataSource.deleteRoom("room-1", "admin-uid")
+
+        verify(exactly = 0) { transaction.get(roomNameDocRef) }
+        verify(exactly = 1) { transaction.delete(roomDocRef) }
+        verify(exactly = 0) { transaction.delete(roomNameDocRef) }
+    }
+
+    @Test(expected = NotRoomAdminDataException::class)
+    fun `deleteRoom throws NotRoomAdminDataException when caller is connected non-admin`() = runTest {
+        val nonAdminEntry = ConnectedUserFirestoreDto(
+            uid = "user-2",
+            username = "Bob",
+            joinedAt = Timestamp(Date(nowMillis - 60_000L)),
+            lastHeartbeatAt = Timestamp(Date(nowMillis - 5_000L))
+        )
+        val room = LiveRoomFirestoreDto(
+            id = "room-1",
+            name = "Test",
+            administratorUid = "admin-uid",
+            connectedUsers = mapOf("user-2" to nonAdminEntry)
+        )
+        val roomSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns true
+            every { id } returns "room-1"
+            every { toObject(LiveRoomFirestoreDto::class.java) } returns room
+        }
+        val sessionSnapshot = mockk<DocumentSnapshot> { every { exists() } returns false }
+        val transaction = mockk<Transaction>(relaxed = true) {
+            every { get(roomDocRef) } returns roomSnapshot
+            every { get(sessionDocRef) } returns sessionSnapshot
+        }
+        every { firestore.runTransaction(any<Transaction.Function<Unit>>()) } answers {
+            firstArg<Transaction.Function<Unit>>().apply(transaction)
+            Tasks.forResult(Unit)
+        }
+
+        dataSource.deleteRoom("room-1", "user-2")
+    }
+
+    @Test(expected = UserNotInRoomDataException::class)
+    fun `deleteRoom throws UserNotInRoomDataException when caller is not connected`() = runTest {
+        val room = LiveRoomFirestoreDto(
+            id = "room-1",
+            name = "Test",
+            administratorUid = "admin-uid",
+            connectedUsers = emptyMap()
+        )
+        val roomSnapshot = mockk<DocumentSnapshot> {
+            every { exists() } returns true
+            every { id } returns "room-1"
+            every { toObject(LiveRoomFirestoreDto::class.java) } returns room
+        }
+        val sessionSnapshot = mockk<DocumentSnapshot> { every { exists() } returns false }
+        val transaction = mockk<Transaction>(relaxed = true) {
+            every { get(roomDocRef) } returns roomSnapshot
+            every { get(sessionDocRef) } returns sessionSnapshot
+        }
+        every { firestore.runTransaction(any<Transaction.Function<Unit>>()) } answers {
+            firstArg<Transaction.Function<Unit>>().apply(transaction)
+            Tasks.forResult(Unit)
+        }
+
+        dataSource.deleteRoom("room-1", "admin-uid")
+    }
+
+    @Test(expected = RoomNotFoundDataException::class)
+    fun `deleteRoom throws RoomNotFoundDataException when room does not exist`() = runTest {
+        val roomSnapshot = mockk<DocumentSnapshot> { every { exists() } returns false }
+        val sessionSnapshot = mockk<DocumentSnapshot> { every { exists() } returns false }
+        val transaction = mockk<Transaction>(relaxed = true) {
+            every { get(roomDocRef) } returns roomSnapshot
+            every { get(sessionDocRef) } returns sessionSnapshot
+        }
+        every { firestore.runTransaction(any<Transaction.Function<Unit>>()) } answers {
+            firstArg<Transaction.Function<Unit>>().apply(transaction)
+            Tasks.forResult(Unit)
+        }
+
+        dataSource.deleteRoom("room-1", "admin-uid")
     }
 }

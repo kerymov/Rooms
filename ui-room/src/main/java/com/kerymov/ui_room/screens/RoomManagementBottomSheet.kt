@@ -18,16 +18,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.PersonRemove
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.SheetState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -49,6 +52,7 @@ import com.kerymov.ui_room.models.RoomParticipantUi
 private sealed interface AdminConfirmationAction {
     data class TransferAdmin(val participant: RoomParticipantUi) : AdminConfirmationAction
     data class RemoveUser(val participant: RoomParticipantUi) : AdminConfirmationAction
+    data object DeleteRoom : AdminConfirmationAction
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -60,9 +64,11 @@ fun RoomManagementBottomSheet(
     participants: List<RoomParticipantUi>,
     currentUserUid: String,
     isForcingNewRound: Boolean,
+    isDeletingRoom: Boolean,
     onForceNewRound: () -> Unit,
     onTransferAdminRights: (targetUid: String) -> Unit,
     onRemoveUser: (targetUid: String) -> Unit,
+    onDeleteRoom: () -> Unit,
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -100,12 +106,30 @@ fun RoomManagementBottomSheet(
                     )
                 )
             }
+
+            AdminConfirmationAction.DeleteRoom -> {
+                CustomAlertDialog(
+                    title = "Delete room",
+                    message = "Delete \"$roomName\"? All connected participants will be disconnected and this action cannot be undone.",
+                    onDismiss = { pendingAction = null },
+                    onConfirm = {
+                        pendingAction = null
+                        onDeleteRoom()
+                    },
+                    dismissButtonText = "Cancel",
+                    confirmButtonText = "Delete",
+                    colors = CustomAlertDialogDefaults.alertColors(
+                        confirmButtonColor = MaterialTheme.colorScheme.error
+                    )
+                )
+            }
         }
     }
 
     ModalBottomSheet(
         sheetState = sheetState,
-        onDismissRequest = onDismissRequest,
+        onDismissRequest = { if (!isDeletingRoom) onDismissRequest() },
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = !isDeletingRoom),
         dragHandle = { BottomSheetDefaults.DragHandle(color = MaterialTheme.colorScheme.primary) },
         containerColor = MaterialTheme.colorScheme.background,
         modifier = modifier.statusBarsPadding()
@@ -132,7 +156,7 @@ fun RoomManagementBottomSheet(
 
             Button(
                 onClick = onForceNewRound,
-                enabled = !isForcingNewRound,
+                enabled = !isForcingNewRound && !isDeletingRoom,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -172,9 +196,11 @@ fun RoomManagementBottomSheet(
             )
 
             LazyColumn(
-                contentPadding = PaddingValues(bottom = 24.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
             ) {
                 items(
                     items = participants,
@@ -183,6 +209,7 @@ fun RoomManagementBottomSheet(
                     ParticipantManagementRow(
                         participant = participant,
                         isSelf = participant.uid == currentUserUid,
+                        actionsEnabled = !isDeletingRoom,
                         onTransferAdminClick = {
                             pendingAction = AdminConfirmationAction.TransferAdmin(participant)
                         },
@@ -192,6 +219,48 @@ fun RoomManagementBottomSheet(
                     )
                 }
             }
+
+            Divider(
+                orientation = Orientation.Horizontal,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Button(
+                onClick = { pendingAction = AdminConfirmationAction.DeleteRoom },
+                enabled = !isDeletingRoom,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                    disabledContainerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.6f),
+                    disabledContentColor = MaterialTheme.colorScheme.onError
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            ) {
+                if (isDeletingRoom) {
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.onError,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(text = "Deleting room...")
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteForever,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(text = "Delete room")
+                }
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
         }
     }
 }
@@ -200,6 +269,7 @@ fun RoomManagementBottomSheet(
 private fun ParticipantManagementRow(
     participant: RoomParticipantUi,
     isSelf: Boolean,
+    actionsEnabled: Boolean,
     onTransferAdminClick: () -> Unit,
     onRemoveUserClick: () -> Unit,
 ) {
@@ -246,14 +316,20 @@ private fun ParticipantManagementRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                IconButton(onClick = onTransferAdminClick) {
+                IconButton(
+                    onClick = onTransferAdminClick,
+                    enabled = actionsEnabled
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.AdminPanelSettings,
                         contentDescription = "Transfer admin rights",
                         tint = MaterialTheme.colorScheme.primary
                     )
                 }
-                IconButton(onClick = onRemoveUserClick) {
+                IconButton(
+                    onClick = onRemoveUserClick,
+                    enabled = actionsEnabled
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.PersonRemove,
                         contentDescription = "Remove participant",
